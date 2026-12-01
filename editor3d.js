@@ -578,15 +578,16 @@ function e3dSync() {
     // мешает — прячем. Снимут отделку («Удалить всё») — рамки вернутся.
     // Считается материал СВОЕГО раздела: у второй отделки он может быть ещё не
     // выбран, когда у первой уже есть.
-    // Рамка охватывает и грани угловых столбов, которые красятся вместе с
-    // куском (facadeSelectionBoxes): иначе на углу обшивка выходила за рамку.
+    // Контур — по тому, что уйдёт в расчёт (facadeSelectionOutlines, правка
+    // 2026-12-01): у фронтона по скату крыши и в пределах стены, а не
+    // прямоугольником; грани угловых столбов, которые красятся вместе с
+    // куском, входят в его контур.
     const hasMat = !!(S.elementMat && S.elementMat[sec]);
-    for (const box of hasMat ? [] : facadeSelectionBoxes(sec)) {
-      const h = new THREE.Box3Helper(box, E3D_COL_SEL);
-      h.material.depthTest = false;
-      h.material.toneMapped = false;
-      h.renderOrder = 999;
-      g.add(h);
+    const mat = new THREE.LineBasicMaterial({ color: E3D_COL_SEL, depthTest: false, toneMapped: false });
+    for (const pts of hasMat ? [] : facadeSelectionOutlines(sec)) {
+      const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), mat);
+      line.renderOrder = 999;
+      g.add(line);
     }
   } else if (kind === 'line') {
     const pts = S.pts[sec] || [];

@@ -189,9 +189,9 @@ viewer3d-core/builders/railing — classic scripts с общей глобаль�
 ```
 color-management.js?v=1   styles-desktop.css?v=61   styles-mobile.css?v=10
 state.js?v=78             canvas.js?v=72            shared/house-builder.js?v=92
-ResourceManager.js?v=16   webgl-guard.js?v=1        viewer3d-core.js?v=170
+ResourceManager.js?v=16   webgl-guard.js?v=1        viewer3d-core.js?v=172
 viewer3d-builders.js?v=70 viewer3d-railing.js?v=19  viewer3d-entourage.js?v=14
-editor3d.js?v=29          hints.js?v=1              nav-desktop.js?v=152
+editor3d.js?v=30          hints.js?v=2              nav-desktop.js?v=152
 nav-mobile.js?v=12        project-io.js?v=8         backend_API/Calculator.js?v=5
 ```
 
@@ -977,6 +977,25 @@ editor3d.js), `mHintTake` / `mHintClosed` / `mHintText`
   продуктом масштаб текстуры на балясинах.
 - В «Порядок подключения скриптов» добавлен актуальный срез `?v=N`, чтобы версии не искать
   по журналу; в решения — две строки про снап ограждения.
+
+Ветка **Mobile**: правки 2026-12-01 — фронтон в расчёте фасада.
+
+- **«Участок выходит за стену»** у фронтона: фронтон в сцене нарочно расширен
+  на свес карниза (shared/house-builder.js, buildGableRoof — чтобы с торца не
+  было щели под крышей), и крайние куски уходили за угол дома на 0,3 м
+  (x от −300 до 7800 при стене 7500) — бэкенд отказывал в расчёте.
+  `facadePieces` теперь отсекает участок полосой 0…длина стены
+  (`_facadeClipX`, пустые после отсечения не шлёт). Площадь фронтона
+  считается по стене: у угла его высота — подъём крыши над свесом (≈0,16 м).
+- **Подсветка выбора — по контуру** (`facadeSelectionOutlines`, вместо
+  прямоугольных `facadeSelectionBoxes`, удалены): тот же контур, что уходит в
+  расчёт — у фронтона по скату крыши, с вырезом окна, в пределах стены; кусок
+  и грани угловых столбов на одной стене — один контур, вынесен на 4 см
+  наружу. Прямоугольные рамки над скатом выглядели так, будто и эта площадь
+  попадает в смету.
+- `hints.js?v=2` — тексты подсказок отредактированы в Mobile (9e9cedb) без
+  смены версии; поднята, чтобы браузеры не держали старые из кэша.
+- Cache-bust: `viewer3d-core.js?v=172`, `editor3d.js?v=30`, `hints.js?v=2`.
 
 Ветка **Mobile**: правки 2026-11-23 — ступени, грядки, мебель, ползунки, тексты подсказок.
 
