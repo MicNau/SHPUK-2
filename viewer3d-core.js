@@ -2292,28 +2292,52 @@ function _facadeSecParts(secId) {
   return parts;
 }
 
-// Рамки выбора раздела в 3D (editor3d): бокс куска, расширенный на грани
-// угловых столбов, которые красятся вместе с ним, — рамка совпадает с тем,
-// что будет обшито и посчитано.
-function facadeSelectionBoxes(secId) {
-  const boxes = new Map();
-  for (const part of _facadeSecParts(secId)) {
-    const b = new THREE.Box3().setFromObject(part.obj);
-    const cur = boxes.get(part.host);
-    if (cur) cur.union(b); else boxes.set(part.host, b);
+// Контуры выбора раздела в 3D (editor3d, правка 2026-12-01): вместо
+// прямоугольной рамки — контур того, что уйдёт в расчёт (facadePieces):
+// скат фронтона, вырез окна, без части под свесом карниза. Кусок и грани
+// угловых столбов, которые красятся вместе с ним, на одной стене — один
+// контур. Возвращает массивы мировых точек (замкнутые ломаные), чуть
+// вынесенные наружу от стены, чтобы линия не тонула в обшивке.
+function facadeSelectionOutlines(secId) {
+  const segs = (threeState && threeState.facadeSegs) || [];
+  const edges = _facadeWallEdges();
+  if (!segs.length || !edges.length) return [];
+  let baseY = Infinity;
+  for (const s of segs) {
+    if (!/^f0:/.test(s.userData.segId || '')) continue;
+    baseY = Math.min(baseY, new THREE.Box3().setFromObject(s).min.y);
   }
-  // Рамка — по тому, что посчитается (facadePieces): куски фронтона под свесом
-  // карниза выходят за угол дома, их часть за габаритом дома в расчёт не идёт.
+  if (!isFinite(baseY)) baseY = 0;
   const poly = (typeof _housePoly !== 'undefined' && _housePoly) ? _housePoly.corners : null;
-  if (poly && poly.length >= 3) {
-    const xs = poly.map(c => c.x), zs = poly.map(c => c.z);
-    const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...zs), z1 = Math.max(...zs);
-    for (const b of boxes.values()) {
-      b.min.x = Math.max(b.min.x, x0); b.max.x = Math.min(b.max.x, x1);
-      b.min.z = Math.max(b.min.z, z0); b.max.z = Math.min(b.max.z, z1);
+  const cx = poly ? poly.reduce((t, c) => t + c.x, 0) / poly.length : 0;
+  const cz = poly ? poly.reduce((t, c) => t + c.z, 0) / poly.length : 0;
+  const groups = new Map();          // host + стена → { e, flat[] }
+  for (const part of _facadeSecParts(secId)) {
+    const pts = _facadeMeshPoints(part.obj);
+    if (pts.length < 3) continue;
+    let e = _facadeWallOf(part.host === part.obj ? pts : _facadeMeshPoints(part.host), edges);
+    if (e && part.axis && Math.abs(part.axis === 'x' ? e.ux : e.uz) < 0.9) {
+      e = _facadeWallOf(pts, edges.filter(q => Math.abs(part.axis === 'x' ? q.ux : q.uz) >= 0.9)) || e;
     }
+    if (!e) continue;
+    const key = part.host.uuid + '|' + e.id;
+    let gr = groups.get(key);
+    if (!gr) groups.set(key, gr = { e, flat: [] });
+    for (const p of pts) gr.flat.push({ x: (p.x - e.ax) * e.ux + (p.z - e.az) * e.uz, y: p.y - baseY });
   }
-  return [...boxes.values()].filter(b => b.max.x >= b.min.x && b.max.z >= b.min.z);
+  const out = [];
+  const OUT = 0.04;                  // м наружу от стены
+  for (const { e, flat } of groups.values()) {
+    const hull = _facadeClipX(_facadeHull(flat), 0, e.len);
+    if (hull.length < 3 || _facadePolyArea(hull) < 1e-4) continue;
+    // Наружная нормаль — от центра дома.
+    let nx = e.uz, nz = -e.ux;
+    const mx = e.ax + e.ux * e.len / 2, mz = e.az + e.uz * e.len / 2;
+    if ((mx - cx) * nx + (mz - cz) * nz < 0) { nx = -nx; nz = -nz; }
+    out.push(hull.map(q => new THREE.Vector3(
+      e.ax + e.ux * q.x + nx * OUT, baseY + q.y, e.az + e.uz * q.x + nz * OUT)));
+  }
+  return out;
 }
 
 function facadePieces(secId, productId) {
