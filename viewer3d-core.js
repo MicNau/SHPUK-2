@@ -2228,6 +2228,34 @@ function _facadeHull(pts) {
   return half(p).concat(half(p.slice().reverse()));
 }
 
+// Отсечение многоугольника полосой lo ≤ x ≤ hi (Сазерленд — Ходжмен; выпуклая
+// оболочка остаётся выпуклой).
+function _facadeClipX(poly, lo, hi) {
+  const clip = (src, inside, cut) => {
+    const out = [];
+    for (let i = 0; i < src.length; i++) {
+      const a = src[i], b = src[(i + 1) % src.length];
+      const ia = inside(a), ib = inside(b);
+      if (ia) out.push(a);
+      if (ia !== ib) out.push(cut(a, b));
+    }
+    return out;
+  };
+  const at = (a, b, x) => ({ x, y: a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x) });
+  let r = clip(poly, q => q.x >= lo - 1e-6, (a, b) => at(a, b, lo));
+  if (r.length) r = clip(r, q => q.x <= hi + 1e-6, (a, b) => at(a, b, hi));
+  return r;
+}
+
+function _facadePolyArea(poly) {
+  let a = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+
 // Для каждого выбранного куска раздела — объекты, которые красятся вместе с ним
 // и должны попасть в его участок/рамку: { obj, edgeOf }. edgeOf — объект, по
 // которому определяется стена (сам кусок, сосед столба, пояс карниза), axis —
@@ -2274,7 +2302,18 @@ function facadeSelectionBoxes(secId) {
     const cur = boxes.get(part.host);
     if (cur) cur.union(b); else boxes.set(part.host, b);
   }
-  return [...boxes.values()];
+  // Рамка — по тому, что посчитается (facadePieces): куски фронтона под свесом
+  // карниза выходят за угол дома, их часть за габаритом дома в расчёт не идёт.
+  const poly = (typeof _housePoly !== 'undefined' && _housePoly) ? _housePoly.corners : null;
+  if (poly && poly.length >= 3) {
+    const xs = poly.map(c => c.x), zs = poly.map(c => c.z);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...zs), z1 = Math.max(...zs);
+    for (const b of boxes.values()) {
+      b.min.x = Math.max(b.min.x, x0); b.max.x = Math.min(b.max.x, x1);
+      b.min.z = Math.max(b.min.z, z0); b.max.z = Math.min(b.max.z, z1);
+    }
+  }
+  return [...boxes.values()].filter(b => b.max.x >= b.min.x && b.max.z >= b.min.z);
 }
 
 function facadePieces(secId, productId) {
@@ -2301,8 +2340,12 @@ function facadePieces(secId, productId) {
     }
     if (!e) continue;
     const flat = pts.map(p => ({ x: (p.x - e.ax) * e.ux + (p.z - e.az) * e.uz, y: p.y - baseY }));
-    const hull = _facadeHull(flat);
-    if (hull.length < 3) continue;
+    // Участок — только в пределах стены (правка 2026-12-01): фронтон в сцене
+    // расширен на свес карниза (shared/house-builder.js, чтобы с торца не было
+    // щели под крышей), и крайние его куски выходили за угол дома на 0,3 м —
+    // бэкенд отвечал «Участок выходит за стену». Под свесом обшивать нечего.
+    const hull = _facadeClipX(_facadeHull(flat), 0, e.len);
+    if (hull.length < 3 || _facadePolyArea(hull) < 1e-4) continue;
     out.push({
       wallId: e.id,
       productId: productId || null,
