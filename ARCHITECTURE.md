@@ -191,7 +191,7 @@ color-management.js?v=1   styles-desktop.css?v=61   styles-mobile.css?v=10
 state.js?v=78             canvas.js?v=72            shared/house-builder.js?v=92
 ResourceManager.js?v=16   webgl-guard.js?v=1        viewer3d-core.js?v=171
 viewer3d-builders.js?v=70 viewer3d-railing.js?v=19  viewer3d-entourage.js?v=14
-editor3d.js?v=29          hints.js?v=1              nav-desktop.js?v=152
+editor3d.js?v=29          hints.js?v=2              nav-desktop.js?v=152
 nav-mobile.js?v=12        project-io.js?v=8         backend_API/Calculator.js?v=5
 ```
 
