@@ -340,6 +340,15 @@ const S = {
   // здесь, материалы лежат в S.elementMat.facade / .facade2. Кусок принадлежит
   // одной отделке: выбор во второй снимает его из первой и наоборот.
   wallZones2: {},
+  // Отделка фасада РАМКАМИ (правка 2026-12-18; раньше — выбор кусков стен,
+  // wallZones выше остаются только для старых проектов и переводятся в рамки
+  // при сборке сцены, см. _facadeLegacyToRects). Рамка лежит на одной стене:
+  // { wallId, x, y, w, h } — метры в системе стены (x вдоль стены от её начала
+  // по наружному контуру, y вверх от низа стен первого этажа), как участки
+  // расчёта (facadePieces). Обшивается то, что от стены попадает в рамку:
+  // проёмы и место над скатом фронтона вырезаются сами.
+  facadeRects: { facade: [], facade2: [] },
+  facadeActive: { facade: null, facade2: null },   // выбранная рамка раздела
   // Материалы дома (шаг «Параметры дома»).
   roofMat: 'tile',     // tile | metal_green | metal_red (единственная группа с текстурами)
   // Стены, фундамент и рамы — общая палитра HOUSE_COLORS:
@@ -461,6 +470,23 @@ function facadeZones(secId) {
   }
   if (!S.wallZones) S.wallZones = {};
   return S.wallZones;
+}
+
+// Рамки отделки раздела (правка 2026-12-18) и выбранная из них.
+function facadeRects(secId) {
+  if (!S.facadeRects) S.facadeRects = { facade: [], facade2: [] };
+  const k = secId === 'facade2' ? 'facade2' : 'facade';
+  if (!Array.isArray(S.facadeRects[k])) S.facadeRects[k] = [];
+  return S.facadeRects[k];
+}
+function facadeActiveIdx(secId) {
+  const k = secId === 'facade2' ? 'facade2' : 'facade';
+  const i = S.facadeActive ? S.facadeActive[k] : null;
+  return (i !== null && i !== undefined && facadeRects(k)[i]) ? i : null;
+}
+function setFacadeActiveIdx(secId, i) {
+  if (!S.facadeActive) S.facadeActive = { facade: null, facade2: null };
+  S.facadeActive[secId === 'facade2' ? 'facade2' : 'facade'] = (i === undefined) ? null : i;
 }
 
 // Другой раздел фасада — тот, из которого кусок надо убрать при выборе.

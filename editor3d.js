@@ -56,8 +56,8 @@ const E3D_KIND = {
   paths:        'line',
   fence:        'line',
   railing:      'railing',   // строится по террасе — таскаются только маркеры входа
-  facade:       'facade',    // выбор сегментов стен кликом по самим мешам
-  facade2:      'facade',    // вторая отделка: та же механика, свой набор кусков
+  facade:       'facade',    // рамки на стенах (правка 2026-12-18; раньше — клик по кускам)
+  facade2:      'facade',    // вторая отделка: та же механика, свои рамки
 };
 
 // Палец толще курсора: на телефоне все радиусы попадания растягиваются (режим
@@ -276,8 +276,6 @@ function _e3dFurnIdxOf(obj) {
   return null;
 }
 
-// Элемент фасада под объектом, в который попал луч: id стоит на группе-модуле,
-// а луч приходит в её меш, поэтому поднимаемся по родителям.
 // Калитку берут за саму модель (створку, столб) или в радиусе от её метки.
 // Радиус в метрах растёт с отъездом камеры и на телефоне, как у прочих ручек:
 // метка в 0.64 м с вида сверху на весь участок была меньше курсора (правка 2026-10-26).
@@ -289,13 +287,6 @@ function _e3dGateHit(np, object) {
   return typeof _gateHit === 'function' && _gateHit(np, _e3dR(E3D_GATE_PICK_R) / GRID);
 }
 
-function _e3dFacadeIdOf(obj) {
-  for (let o = obj; o; o = o.parent) {
-    if (o.userData && o.userData.segId) return o.userData.segId;
-  }
-  return null;
-}
-
 // Что под курсором в АКТИВНОМ разделе? → {kind, idx, handle} или null.
 // Ручки выбранного объекта имеют приоритет над телом — иначе за угол не
 // ухватиться, клик всегда попадал бы в прямоугольник.
@@ -304,10 +295,7 @@ function e3dHitTest(np, object) {
   if (!sec) return null;
   const kind = E3D_KIND[sec];
 
-  if (kind === 'facade') {
-    const id = object ? _e3dFacadeIdOf(object) : null;
-    return id ? { kind, idx: id, handle: 'toggle' } : null;
-  }
+  if (kind === 'facade') return null;   // рамки на стенах — _e3dFacadeHit (по лучу)
   if (!np) return null;
 
   // Бассейн проверяем ПЕРВЫМ: он лежит поверх настила своей террасы.
@@ -364,19 +352,10 @@ function e3dSelect(hit) {
   const idx = hit ? hit.idx : null;
   const kind = E3D_KIND[sec];
   if (kind === 'facade') {
-    // Мультивыбор: повторный клик снимает. Клик мимо стены не трогает выбранное —
-    // иначе один промах сбрасывал бы всю отделку.
-    if (idx === null) return;
-    const mine = facadeZones(sec);
-    if (mine[idx]) delete mine[idx];
-    else {
-      mine[idx] = true;
-      // Отделок две, и кусок принадлежит одной: взяли его во вторую — из первой
-      // он уходит, иначе на одном месте лежали бы два материала.
-      delete facadeZones(facadeOtherSec(sec))[idx];
-    }
-    if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
+    // Рамки отделки: клик по рамке выбирает её, мимо — снимает выбор.
+    setFacadeActiveIdx(sec, idx);
     e3dSync();
+    if (typeof _dSyncSectionActions === 'function') _dSyncSectionActions();
     return;
   }
   if (kind === 'rect')       setSecActiveIdx(sec, idx);
@@ -399,7 +378,7 @@ function e3dSelectedIdx() {
   if (kind === 'point') return S.activeFurniture;
   if (kind === 'line')  return (_lineSel.name === sec) ? _lineSel.idx : null;
   if (kind === 'railing') return null;   // отдельных объектов нет — только вход
-  if (kind === 'facade')  return null;   // выбор мультиэлементный, в S.wallZones
+  if (kind === 'facade')  return facadeActiveIdx(sec);
   return null;
 }
 
@@ -573,22 +552,37 @@ function e3dSync() {
       }
     }
   } else if (kind === 'facade') {
-    // Рамки выбора нужны, пока отделка НЕ назначена: без них не видно, что
-    // отмечено. Как только товар выбран, панели видны сами, и разметка только
-    // мешает — прячем. Снимут отделку («Удалить всё») — рамки вернутся.
-    // Считается материал СВОЕГО раздела: у второй отделки он может быть ещё не
-    // выбран, когда у первой уже есть.
-    // Контур — по тому, что уйдёт в расчёт (facadeSelectionOutlines, правка
-    // 2026-12-01): у фронтона по скату крыши и в пределах стены, а не
-    // прямоугольником; грани угловых столбов, которые красятся вместе с
-    // куском, входят в его контур.
+    // Рамки отделки на стенах (правка 2026-12-18): контур каждой рамки, у
+    // выбранной — ручки по углам. Пока товар не выбран, то, что рамка обшьёт
+    // (без проёмов и места над скатом фронтона), залито полупрозрачным — видно,
+    // что уйдёт в смету; с товаром это видно по самим панелям.
+    // Контур рисуется с проверкой глубины: рамки на дальних стенах не должны
+    // просвечивать сквозь дом. Ручки — поверх всего, но только у стены, которая
+    // смотрит на камеру.
     const hasMat = !!(S.elementMat && S.elementMat[sec]);
-    const mat = new THREE.LineBasicMaterial({ color: E3D_COL_SEL, depthTest: false, toneMapped: false });
-    for (const pts of hasMat ? [] : facadeSelectionOutlines(sec)) {
-      const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), mat);
+    const parts = hasMat ? [] : facadeRectParts(sec);
+    facadeRects(sec).forEach((r, i) => {
+      const f = facadeWallFrame(r.wallId);
+      if (!f) return;
+      const col = i === sel ? E3D_COL_SEL : E3D_COL_IDLE;
+      const W = (x, y) => _facadeWallToWorld(f, x, y, E3D_WALL_OUT);
+      const ring = [W(r.x, r.y), W(r.x + r.w, r.y), W(r.x + r.w, r.y + r.h), W(r.x, r.y + r.h)];
+      const lm = _e3dLineMat(col, 2);
+      lm.depthTest = true;
+      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([...ring, ring[0].clone()]), lm);
       line.renderOrder = 999;
       g.add(line);
-    }
+      if (!_e3dWallFacing(f)) return;
+      for (const part of parts) {
+        if (part.ri !== i) continue;
+        const m = _facadePolyMesh(part.e, part.poly, E3D_WALL_OUT * 0.5, new THREE.MeshBasicMaterial({
+          color: col, transparent: true, opacity: i === sel ? 0.28 : 0.18, depthWrite: false,
+          toneMapped: false, side: THREE.DoubleSide,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 }));
+        if (m) { m.renderOrder = 998; g.add(m); }
+      }
+      if (i === sel) for (const h of _e3dFacadeHandles(r)) g.add(_e3dWallHandle(W(h.x, h.y), f.n));
+    });
   } else if (kind === 'line') {
     const pts = S.pts[sec] || [];
     // Ломаная рвётся на сегменты по служебным точкам-разрывам.
@@ -658,6 +652,16 @@ function _e3dSyncOverlay() {
           { x: r.x, y: r.y }, { x: r.x + r.w, y: r.y },
           { x: r.x + r.w, y: r.y + r.h }, { x: r.x, y: r.y + r.h }] });
       });
+    } else if (kind === 'facade') {
+      // Рамка: ширина × высота и площадь, которая уйдёт в смету (без проёмов).
+      facadeRects(sec).forEach((r, i) => {
+        const f = facadeWallFrame(r.wallId);
+        if (!f || !_e3dWallFacing(f)) return;    // рамка на дальней стене — без подписи
+        const net = facadeRectNetArea(sec, i);
+        const W = (x, y) => _facadeWallToWorld(f, x, y, E3D_WALL_OUT);
+        _e3dLabels.push({ text: `${_fmtM3d(r.w)} × ${_fmtM3d(r.h)}  ·  ${net.toFixed(1)} м²`,
+          wcorners: [W(r.x, r.y), W(r.x + r.w, r.y), W(r.x + r.w, r.y + r.h), W(r.x, r.y + r.h)] });
+      });
     } else if (kind === 'railing') {
       // Ширина разрыва — таким же числом, как остальные размеры: на глаз её было
       // не подобрать, а маркеры тянутся по периметру.
@@ -707,6 +711,11 @@ function _e3dScreen(np, W, H) {
   return { x: (_e3dProj.x * 0.5 + 0.5) * W, y: (-_e3dProj.y * 0.5 + 0.5) * H, behind: _e3dProj.z > 1 };
 }
 
+function _e3dScreenW(v, W, H) {
+  _e3dProj.copy(v).project(threeState.camera);
+  return { x: (_e3dProj.x * 0.5 + 0.5) * W, y: (-_e3dProj.y * 0.5 + 0.5) * H, behind: _e3dProj.z > 1 };
+}
+
 function _e3dPlaceLabels() {
   const host = _e3dOverlayEl();
   if (!host || !threeState || !_e3dLabels.length) return;
@@ -717,8 +726,8 @@ function _e3dPlaceLabels() {
     if (!node) return;
     const lw = node.offsetWidth || 0, lh = node.offsetHeight || 0;
     let cx, cy;
-    if (l.corners) {
-      const pts = l.corners.map(c => _e3dScreen(c, W, H));
+    if (l.corners || l.wcorners) {
+      const pts = l.wcorners ? l.wcorners.map(v => _e3dScreenW(v, W, H)) : l.corners.map(c => _e3dScreen(c, W, H));
       if (pts.some(p => p.behind)) { node.style.display = 'none'; return; }
       const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
       cx = (Math.min(...xs) + Math.max(...xs)) / 2;
@@ -746,6 +755,122 @@ function _e3dPlaceLabels() {
     node.style.left = cx + 'px';
     node.style.top  = cy + 'px';
   });
+}
+
+// ── Рамки отделки фасада на стенах (правка 2026-12-18) ───────────────────
+// Рамка ведёт себя как прямоугольник террасы, только лежит на стене: за тело
+// её двигают, за угол меняют размер, края прилипают к углам дома, проёмам и
+// этажам (facadeDragRect в viewer3d-core.js). Попадание и протяжка считаются
+// лучом по плоскости стены рамки, а не по плану.
+const E3D_WALL_OUT = 0.03;   // м — слой редактора чуть снаружи стены
+
+function _e3dFacadeHandles(r) {
+  return [
+    { handle: 'bl', x: r.x,       y: r.y       },
+    { handle: 'br', x: r.x + r.w, y: r.y       },
+    { handle: 'tl', x: r.x,       y: r.y + r.h },
+    { handle: 'tr', x: r.x + r.w, y: r.y + r.h },
+  ];
+}
+
+// Ручка на стене: тот же белый кружок в оранжевой обводке, повёрнутый лицом
+// наружу от стены.
+function _e3dWallHandle(pos, n) {
+  const g = new THREE.Group();
+  for (const [col, rad, z] of [[E3D_COL_SEL, E3D_HANDLE_R, 0], [E3D_COL_HANDLE, E3D_HANDLE_R * 0.62, 0.002]]) {
+    const m = new THREE.Mesh(new THREE.CircleGeometry(rad, 20), new THREE.MeshBasicMaterial({
+      color: col, depthTest: false, transparent: true, opacity: 0.9, side: THREE.DoubleSide, toneMapped: false }));
+    m.position.set(pos.x + n.x * z, pos.y, pos.z + n.z * z);
+    m.lookAt(pos.x + n.x * 10, pos.y, pos.z + n.z * 10);
+    m.renderOrder = 1000;
+    m.userData.e3dMarker = true;
+    m.scale.setScalar(_e3dViewScale());
+    g.add(m);
+  }
+  return g;
+}
+
+// Стена смотрит на камеру (камера с наружной стороны её плоскости).
+function _e3dWallFacing(f) {
+  const c = threeState && threeState.camera;
+  if (!c) return true;
+  return (c.position.x - f.e.ax) * f.n.x + (c.position.z - f.e.az) * f.n.z > 0;
+}
+
+function _e3dSetRay(ev) {
+  const el = threeState.renderer.domElement;
+  const r = el.getBoundingClientRect();
+  _e3dNdc.x =  ((ev.clientX - r.left) / r.width)  * 2 - 1;
+  _e3dNdc.y = -((ev.clientY - r.top)  / r.height) * 2 + 1;
+  _e3dRay.setFromCamera(_e3dNdc, threeState.camera);
+  return _e3dRay.ray;
+}
+
+// Точка луча на плоскости стены → { x, y } в системе стены, t — дальность,
+// front — луч смотрит на стену снаружи. null — луч вдоль стены или за спиной.
+function _e3dWallLocal(ray, f) {
+  const nx = f.n.x, nz = f.n.z;
+  const den = ray.direction.x * nx + ray.direction.z * nz;
+  if (Math.abs(den) < 1e-6) return null;
+  const t = ((f.e.ax - ray.origin.x) * nx + (f.e.az - ray.origin.z) * nz) / den;
+  if (!(t > 0)) return null;
+  const wx = ray.origin.x + ray.direction.x * t, wy = ray.origin.y + ray.direction.y * t;
+  const wz = ray.origin.z + ray.direction.z * t;
+  return { x: (wx - f.e.ax) * f.e.ux + (wz - f.e.az) * f.e.uz, y: wy - f.baseY, t, front: den < 0 };
+}
+
+// Что под курсором: ручка выбранной рамки, иначе тело рамки (ближайшее по лучу).
+function _e3dFacadeHit(ev) {
+  const sec = E3D.sec;
+  if (!sec || !threeState || typeof facadeRects !== 'function') return null;
+  const ray = _e3dSetRay(ev);
+  const rects = facadeRects(sec);
+  const act = facadeActiveIdx(sec);
+  const R = _e3dR(E3D_HANDLE_HIT);
+  if (act !== null) {
+    const r = rects[act], f = facadeWallFrame(r.wallId);
+    const loc = f && _e3dWallLocal(ray, f);
+    if (loc && loc.front) {
+      for (const h of _e3dFacadeHandles(r)) {
+        if (Math.hypot(loc.x - h.x, loc.y - h.y) < R) return { kind: 'frect', idx: act, handle: h.handle, loc };
+      }
+    }
+  }
+  let best = null;
+  rects.forEach((r, i) => {
+    const f = facadeWallFrame(r.wallId);
+    const loc = f && _e3dWallLocal(ray, f);
+    if (!loc || !loc.front) return;
+    if (loc.x < r.x || loc.x > r.x + r.w || loc.y < r.y || loc.y > r.y + r.h) return;
+    if (!best || loc.t < best.loc.t - 1e-6 || (i === act && Math.abs(loc.t - best.loc.t) < 1e-6)) {
+      best = { kind: 'frect', idx: i, handle: 'move', loc };
+    }
+  });
+  return best;
+}
+
+function _e3dFacadeDragStart(hit) {
+  const r = facadeRects(E3D.sec)[hit.idx];
+  if (!r) return null;
+  setFacadeActiveIdx(E3D.sec, hit.idx);
+  return { ...hit, from: { x: hit.loc.x, y: hit.loc.y }, start: { ...r } };
+}
+
+function _e3dFacadeDragMove(ev) {
+  const d = E3D.drag, sec = E3D.sec;
+  const r = facadeRects(sec)[d.idx];
+  const f = r && facadeWallFrame(r.wallId);
+  if (!f) return;
+  const loc = _e3dWallLocal(_e3dSetRay(ev), f);
+  if (!loc) return;
+  const nr = facadeDragRect(d.handle, d.start, loc.x - d.from.x, loc.y - d.from.y);
+  // Рамки одной стены не налезают друг на друга — ни своего раздела, ни второй
+  // отделки: кусок стены обшивается чем-то одним.
+  if (facadeRectBlocked(nr, sec, d.idx)) { _e3dToastOnce('Рамки отделки не должны накладываться'); return; }
+  if (nr.x === r.x && nr.y === r.y && nr.w === r.w && nr.h === r.h) return;
+  Object.assign(r, nr);
+  if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
+  e3dSync();
 }
 
 // ── Перетаскивание ───────────────────────────────────────────────────────
@@ -1088,6 +1213,17 @@ function _e3dOnDown(ev) {
   // Второй палец — это жест камеры (два пальца масштабируют и сдвигают вид):
   // начатую протяжку бросаем, иначе объект уехал бы вместе с видом.
   if (E3D.touch && ev.isPrimary === false) { _e3dCancelPress(); return; }
+  // Рамки отделки фасада лежат на стенах — попадание считается лучом по
+  // плоскостям стен, а не по плану.
+  if (E3D_KIND[E3D.sec] === 'facade') {
+    const fh = _e3dFacadeHit(ev);
+    E3D.press = { x: ev.clientX, y: ev.clientY, hit: fh, np: null, moved: false };
+    if (fh) {
+      E3D.drag = _e3dFacadeDragStart(fh);
+      if (E3D.drag) threeState.controls.enabled = false;
+    }
+    return;
+  }
   const p = _e3dPointAt(ev);
   const hit = p ? e3dHitTest(p.norm, p.object) : null;
   E3D.press = { x: ev.clientX, y: ev.clientY, hit, np: p ? p.norm : null, moved: false };
@@ -1104,6 +1240,7 @@ function _e3dOnMove(ev) {
     if (Math.abs(ev.clientX - E3D.press.x) > E3D_MOVE_TOL
      || Math.abs(ev.clientY - E3D.press.y) > E3D_MOVE_TOL) E3D.press.moved = true;
     if (E3D.press.moved && E3D.drag) {
+      if (E3D.drag.kind === 'frect') { _e3dFacadeDragMove(ev); return; }
       const p = _e3dPointAt(ev);
       if (p) _e3dDragMove(p.norm);
     }
@@ -1132,8 +1269,10 @@ function _e3dOnUp(ev) {
   if (threeState) threeState.controls.enabled = true;
 
   if (pr.moved) {
-    // Перетаскивание закончено — досчитываем сцену набело.
-    if (drag && typeof onParamChange === 'function') onParamChange();
+    // Перетаскивание закончено — досчитываем сцену набело. Рамке фасада
+    // пересборка не нужна: обшивка уже переложена на ходу.
+    if (drag && drag.kind !== 'frect' && typeof onParamChange === 'function') onParamChange();
+    if (drag && drag.kind === 'frect' && typeof _dSyncSummaryBtn === 'function') _dSyncSummaryBtn();
     // Телефон: объект передвинут — настройки уезжают вниз, вид на весь экран.
     if (drag && typeof mAfterSetting === 'function') mAfterSetting();
     return;                                   // без объекта это было вращение камеры
@@ -1147,8 +1286,6 @@ function _e3dOnUp(ev) {
       return;
     }
     e3dSelect(pr.hit);
-    // Кусок фасада отмечен или снят — это настройка (телефон: вид на весь экран).
-    if (E3D_KIND[E3D.sec] === 'facade' && typeof mAfterSetting === 'function') mAfterSetting();
     // Грядка и мебель поворачиваются на 90° тем же кликом, которым выбираются
     // (как было на плане): отдельной ручки у них нет.
     if (pr.hit.kind === 'beds' || pr.hit.kind === 'point') { _e3dRotate(pr.hit); return; }
@@ -1173,8 +1310,9 @@ function _e3dRotate(hit) {
 // Курсор-указатель над своим объектом — видно, что по нему можно кликнуть.
 function _e3dOnHover(ev) {
   if (!E3D.sec || !threeState || E3D.press) return;
-  const p = _e3dPointAt(ev);
-  const hit = p ? e3dHitTest(p.norm, p.object) : null;
+  let hit;
+  if (E3D_KIND[E3D.sec] === 'facade') hit = _e3dFacadeHit(ev);
+  else { const p = _e3dPointAt(ev); hit = p ? e3dHitTest(p.norm, p.object) : null; }
   threeState.renderer.domElement.style.cursor =
     hit ? (hit.handle === 'move' ? 'move' : 'pointer')
         : (E3D_KIND[E3D.sec] === 'line' ? 'crosshair' : '');

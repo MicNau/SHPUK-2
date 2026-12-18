@@ -130,13 +130,20 @@ function buildProjectSnapshot() {
     })) };
   }
   for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
+    // Рамки отделки (правка 2026-12-18) идут в тот же внутренний список
+    // segments строками 'rect:{wallId}:{x}:{y}:{w}:{h}' (мм, система стены) —
+    // формат снимка не меняется. Не переведённые ещё куски старого проекта
+    // (wallZones) — как раньше, идентификаторами.
     const zones = (typeof facadeZones === 'function') ? facadeZones(sec) : {};
-    const ids = Object.keys(zones);
+    const rects = (typeof facadeRects === 'function') ? facadeRects(sec) : [];
+    const mm = v => Math.round(v * 1000);
+    const ids = [...rects.map(r => ['rect', r.wallId, mm(r.x), mm(r.y), mm(r.w), mm(r.h)].join(':')),
+                 ...Object.keys(zones)];
     if (!ids.length) continue;
     const prod = _pioProduct(sec);
     el[sec] = {
       product: prod,
-      segments: ids,                       // id кусков — по ним восстанавливается выбор
+      segments: ids,                       // рамки (и старые id кусков) — по ним восстанавливается выбор
       // Участки обшивки в системе стены: то же, что уходит в расчёт фасада.
       pieces: (typeof facadePieces === 'function')
         ? facadePieces(sec, (prod && prod.productId) || null) : [],
@@ -243,8 +250,17 @@ function applyProjectSnapshot(snap) {
     const src = el[sec];
     if (!src) continue;
     const zones = {};
-    for (const id of (src.segments || [])) zones[id] = true;
+    const rects = [];
+    for (const id of (src.segments || [])) {
+      const m = /^rect:(\d+):(-?\d+):(-?\d+):(\d+):(\d+)$/.exec(String(id));
+      if (m) rects.push({ wallId: +m[1], x: +m[2] / 1000, y: +m[3] / 1000, w: +m[4] / 1000, h: +m[5] / 1000 });
+      else zones[id] = true;               // старый проект: куски переведутся в рамки при сборке сцены
+    }
     if (sec === 'facade2') S.wallZones2 = zones; else S.wallZones = zones;
+    const list = facadeRects(sec);
+    list.length = 0;
+    list.push(...rects);
+    setFacadeActiveIdx(sec, null);
     if (!S.sections.includes(sec)) S.sections.push(sec);
     useProduct(sec, src.product);
   }

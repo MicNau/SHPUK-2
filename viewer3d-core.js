@@ -1898,6 +1898,11 @@ function _collectFacadeSegments(root) {
   pillars = pillars.filter(p => !p.userData.facadeFollow).concat(bands);
   threeState.facadeSegs = segs;
   threeState.facadePillars = pillars;
+  // Поверхность стен для рамок отделки считается заново (_facadeSurfaces), панели
+  // ложатся в тот же корень, что и дом (_applyFacadeSelection).
+  threeState._facadeSurf = null;
+  threeState._facadeRoot = root;
+  threeState._facadeOverlay = null;
   // Смежность столбов с элементами фасада (bbox-касание с допуском) — один раз
   // на пересборку; по ней столб следует за состоянием соседних вставок.
   if (pillars.length && segs.length) {
@@ -2010,90 +2015,96 @@ function _facadePanelMaterial(secId) {
     envMap: env, envMapIntensity: env ? 0.5 : 0,
   });
   m.name = 'mat_facade';
+  // Панели лежат поверх стены (FACADE_PANEL_OUT) — сдвиг глубины снимает мерцание.
+  m.polygonOffset = true; m.polygonOffsetFactor = -1; m.polygonOffsetUnits = -2;
   if (em.textures && _applyDeckProductTextures({ deck: m }, em.textures)) return m;
   if (em.color) { m.color.set(em.color); return m; }
   m.dispose();
   return null;
 }
 
-// Применяет выбор/материал к сегментам БЕЗ пересборки сцены (дёшево — вызывается
-// на каждый клик на плане). Родной материал меша (после _applyHouseMaterials)
-// кэшируется в userData._baseMat и возвращается при снятии выбора. Мировой box-UV
-// ставится мешу один раз (userData._facadeUV) — текстура панелей не растягивается
-// масштабом сегмента. Подсветки выбора в 3D нет: выбор виден на плане, в 3D —
-// результат (панели). Материал не выбран → сцена не меняется.
+// Обшивка по рамкам (правка 2026-12-18; раньше перекрашивались выбранные
+// куски стен целиком). Куски стен, угловые столбы и пояса карниза остаются со
+// своим материалом, а поверх них кладутся плоские панели — то, что от стены
+// попало в рамку (facadeRectParts): проёмы и место над скатом фронтона
+// вырезаются сами, потому что куски стены вокруг окна и фронтон по скату уже
+// нарезаны так при сборке дома. Пересборки сцены не нужно — вызывается на
+// каждую правку рамки и смену товара. Материал не выбран → панелей нет, видна
+// только рамка в редакторе (editor3d.js) с заливкой того, что попадёт в смету.
 function _applyFacadeSelection() {
   if (!threeState || !threeState.facadeSegs || !threeState.facadeSegs.length) return;
   const secs = (typeof FACADE_SECS !== 'undefined') ? FACADE_SECS : ['facade'];
-  // Материал на каждую отделку свой. Прежний общий кэш держал один материал —
-  // теперь их столько же, сколько отделок.
+  _facadeLegacyToRects();
+  _facadeFitRects();
+  // Первая рамка раздела, если при его открытии сцены ещё не было.
+  if (typeof _dFacadeSeedRetry === 'function') _dFacadeSeedRetry();
+  // Прежняя покраска кусков (если сцена её помнит) — снимаем.
+  const unpaint = o => o.traverse(m => {
+    if (m.isMesh && m.userData._baseMat) m.material = m.userData._baseMat;
+  });
+  threeState.facadeSegs.forEach(unpaint);
+  (threeState.facadePillars || []).forEach(unpaint);
+  // Старые панели и их материалы.
+  const old = threeState._facadeOverlay;
+  if (old) {
+    if (old.parent) old.parent.remove(old);
+    old.traverse(o => { if (o.isMesh && o.geometry) o.geometry.dispose(); });
+  }
+  threeState._facadeOverlay = null;
   for (const m of (threeState._facadePanelMats || [])) { if (m) m.dispose(); }
-  const mats = {};
-  for (const sec of secs) mats[sec] = _facadePanelMaterial(sec);
-  threeState._facadePanelMats = secs.map(sec => mats[sec]);
-  // Общий раскрасчик: панель (с одноразовым мировым UV) либо родной материал.
-  const paint = (rootObj, panel) => {
-    rootObj.traverse(o => {
-      if (!o.isMesh || !o.material) return;
-      if (!o.userData._baseMat) o.userData._baseMat = o.material;
-      if (panel) {
-        if (!o.userData._facadeUV) { _applyWorldBoxUV(o, HOUSE_WALL_TILE); o.userData._facadeUV = true; }
-        o.material = panel;
-      } else {
-        o.material = o.userData._baseMat;
-      }
-    });
-  };
-  // Раздел, которому принадлежит кусок. Кусок числится за одной отделкой:
-  // выбор во второй снимает его из первой (см. e3dSelect).
-  const secOf = id => secs.find(sec => facadeZones(sec)[id]) || null;
+  threeState._facadePanelMats = [];
+  const root = threeState._facadeRoot;
+  if (!root) return;
+  const group = new THREE.Group();
+  group.name = 'facadeCladding';
+  root.updateMatrixWorld(true);
+  const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  for (const sec of secs) {
+    const parts = facadeRectParts(sec);
+    if (!parts.length) continue;
+    const mat = _facadePanelMaterial(sec);
+    if (!mat) continue;
+    threeState._facadePanelMats.push(mat);
+    for (const part of parts) {
+      const mesh = _facadePolyMesh(part.e, part.poly, FACADE_PANEL_OUT, mat);
+      if (!mesh) continue;
+      mesh.geometry.applyMatrix4(rootInv);
+      group.add(mesh);
+      mesh.updateWorldMatrix(true, false);
+    }
+  }
+  if (!group.children.length) return;
+  root.add(group);
+  group.updateMatrixWorld(true);
+  for (const m of group.children) _applyWorldBoxUV(m, HOUSE_WALL_TILE);
+  threeState._facadeOverlay = group;
+}
 
-  for (const seg of threeState.facadeSegs) {
-    const sec = secOf(seg.userData.segId);
-    paint(seg, sec ? mats[sec] : null);
-  }
+// Панели лежат чуть снаружи стены, чтобы не мерцать с её поверхностью.
+const FACADE_PANEL_OUT = 0.008;   // м
 
-  // Угловые столбы — «под ближайшую вставку»: столб красится материалом той
-  // отделки, к которой относится примыкающий к нему выбранный кусок. Флаг
-  // _facadeSec читает facadeSelectedAreaM2 (площадь столба идёт в смету своего
-  // раздела). Прежнее правило «пустой выбор = весь фасад» с двумя отделками не
-  // работает: вторая залила бы собой весь дом.
-  // Угловой столб красится ПО ГРАНЯМ (правка 2026-09-26): грань в плоскости
-  // стены берёт отделку этой стены, а соседняя грань остаётся родной, если её
-  // стена не выбрана. Пояс карниза (facadeFollow) — полоса одной стены, он
-  // красится целиком, как раньше.
-  // Сначала пояса карниза: по ним потом красятся угловые столбы на уровне карниза.
-  const pillars = threeState.facadePillars || [];
-  for (const p of pillars) {
-    if (!p.userData.facadeFollow) continue;
-    const sec = (p.userData._adjIds || []).map(secOf).find(Boolean) || null;
-    p.userData._facadeSec = sec;
-    p.userData._facadeOn = !!sec;
-    paint(p, sec ? mats[sec] : null);
-  }
-  const bandSec = list => (list || []).map(o => o.userData._facadeSec).find(Boolean) || null;
-  for (const p of pillars) {
-    if (p.userData.facadeFollow) continue;
-    const secZf = _facadePillarFaceHidden(p, 'x') ? null
-               : (p.userData._adjAlongX || []).map(secOf).find(Boolean)
-               || bandSec(p.userData._followAlongX) || null;                         // грани ±Z
-    const secXf = _facadePillarFaceHidden(p, 'z') ? null
-               : (p.userData._adjAlongZ || []).map(secOf).find(Boolean)
-               || bandSec(p.userData._followAlongZ) || null;                         // грани ±X
-    p.userData._facadeSecX = secXf;
-    p.userData._facadeSecZ = secZf;
-    p.userData._facadeSec = secXf || secZf;
-    p.userData._facadeOn = !!(secXf || secZf);
-    p.traverse(o => {
-      if (!o.isMesh || !o.material) return;
-      if (!o.userData._baseMat) o.userData._baseMat = o.material;
-      const base = o.userData._baseMat;
-      if (!secXf && !secZf) { o.material = base; return; }
-      _facadeFaceGroups(o);
-      if (!o.userData._facadeUV) { _applyWorldBoxUV(o, HOUSE_WALL_TILE); o.userData._facadeUV = true; }
-      o.material = [secXf ? mats[secXf] : base, secZf ? mats[secZf] : base, base];
-    });
-  }
+// Плоский меш по выпуклому многоугольнику в системе стены (мировые координаты).
+function _facadePolyMesh(e, poly, out, mat) {
+  if (!poly || poly.length < 3) return null;
+  const f = facadeWallFrame(e.id);
+  if (!f) return null;
+  const pos = [];
+  const P = q => { const w = _facadeWallToWorld(f, q.x, q.y, out); return [w.x, w.y, w.z]; };
+  // Лицевая сторона — наружу: обход против часовой в системе стены даёт
+  // нормаль u × y = (−uz, 0, ux); если наружу смотрит обратная — обход разворачиваем.
+  let ring = poly.slice();
+  let sa = 0;
+  for (let i = 0; i < ring.length; i++) { const p = ring[i], q = ring[(i + 1) % ring.length]; sa += p.x * q.y - q.x * p.y; }
+  if (sa < 0) ring.reverse();
+  if ((-e.uz) * f.n.x + e.ux * f.n.z < 0) ring.reverse();
+  for (let i = 1; i + 1 < ring.length; i++) pos.push(...P(ring[0]), ...P(ring[i]), ...P(ring[i + 1]));
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  mesh.userData.facadePanel = true;
+  return mesh;
 }
 
 // Столб во ВНУТРЕННЕМ углу (Г-образный дом) стоит за углом контура: его грани
@@ -2119,30 +2130,10 @@ function _facadePillarFaceHidden(p, axis) {
   return hidden;
 }
 
-// Площадь элементов под отделку (м²) для сметы; пустой выбор = весь фасад.
-// Оконная колонка — два меша с общим segId и СВОИМИ segH (перемычка/подоконник),
-// сумма по мешам даёт точную площадь без задвоения. Угловые столбы добавляются
-// по флагу _facadeOn (выставляет _applyFacadeSelection).
+// Площадь отделки раздела (м²) для сметы: то, что от стен попало в его рамки
+// (проёмы и место над фронтоном не считаются) — та же площадь, что в pieces.
 function facadeSelectedAreaM2(secId) {
-  const sec = secId || 'facade';
-  const segs = (threeState && threeState.facadeSegs) || [];
-  if (!segs.length) return 0;
-  const zones = (typeof facadeZones === 'function') ? facadeZones(sec) : {};
-  const list = segs.filter(s => zones[s.userData.segId]);
-  // Фронтон не прямоугольный: у него вместо segW×segH записана готовая площадь
-  // (segArea) — сумма площадей его треугольников, без выреза под окно.
-  let a = list.reduce((s, o) => s + (o.userData.segArea !== undefined
-    ? o.userData.segArea
-    : (o.userData.segW || 0) * (o.userData.segH || 0)), 0);
-  // Угловой столб: у него две наружные грани (segW — их общая ширина), и каждая
-  // идёт в смету СВОЕЙ отделки — той, что выбрана на стене в её плоскости.
-  for (const p of ((threeState && threeState.facadePillars) || [])) {
-    const face = (p.userData.segW || 0) * (p.userData.segH || 0);
-    if (p.userData.facadeFollow) { if (p.userData._facadeSec === sec) a += face; continue; }
-    if (p.userData._facadeSecX === sec) a += face / 2;
-    if (p.userData._facadeSecZ === sec) a += face / 2;
-  }
-  return a;
+  return facadeRectParts(secId || 'facade').reduce((a, p) => a + _facadePolyArea(p.poly), 0);
 }
 
 // ── Участки обшивки для расчёта (calculate_facade, ключ pieces) ──────────
@@ -2256,127 +2247,311 @@ function _facadePolyArea(poly) {
   return Math.abs(a) / 2;
 }
 
-// Для каждого выбранного куска раздела — объекты, которые красятся вместе с ним
-// и должны попасть в его участок/рамку: { obj, edgeOf }. edgeOf — объект, по
-// которому определяется стена (сам кусок, сосед столба, пояс карниза), axis —
-// для грани столба: 'x' — грань в плоскости стены вдоль X, 'z' — вдоль Z.
-function _facadeSecParts(secId) {
-  const sec = secId || 'facade';
-  const segs = (threeState && threeState.facadeSegs) || [];
-  const zones = (typeof facadeZones === 'function') ? facadeZones(sec) : {};
-  const byId = {};
-  for (const s of segs) (byId[s.userData.segId] = byId[s.userData.segId] || []).push(s);
-  const parts = [];
-  for (const s of segs) if (zones[s.userData.segId]) parts.push({ obj: s, host: s });
-  const pillars = (threeState && threeState.facadePillars) || [];
-  for (const p of pillars) {
-    if (p.userData.facadeFollow && p.userData._facadeSec === sec) parts.push({ obj: p, host: p });
-  }
-  // Хозяин грани столба: выбранный сосед в плоскости этой грани, иначе пояс
-  // карниза, за которым грань следует.
-  const hostOf = (ids, bands) => {
-    for (const id of ids || []) if (zones[id] && byId[id]) return byId[id][0];
-    return (bands || []).find(b => b.userData._facadeSec === sec) || null;
-  };
-  for (const p of pillars) {
-    if (p.userData.facadeFollow) continue;
-    if (p.userData._facadeSecZ === sec) {
-      const host = hostOf(p.userData._adjAlongX, p.userData._followAlongX);
-      if (host) parts.push({ obj: p, host, axis: 'x' });
-    }
-    if (p.userData._facadeSecX === sec) {
-      const host = hostOf(p.userData._adjAlongZ, p.userData._followAlongZ);
-      if (host) parts.push({ obj: p, host, axis: 'z' });
-    }
-  }
-  return parts;
+// Отсечение многоугольника полосой lo ≤ y ≤ hi — то же, что _facadeClipX, по
+// вертикали.
+function _facadeClipY(poly, lo, hi) {
+  const sw = poly.map(q => ({ x: q.y, y: q.x }));
+  return _facadeClipX(sw, lo, hi).map(q => ({ x: q.y, y: q.x }));
 }
 
-// Контуры выбора раздела в 3D (editor3d, правка 2026-12-01): вместо
-// прямоугольной рамки — контур того, что уйдёт в расчёт (facadePieces):
-// скат фронтона, вырез окна, без части под свесом карниза. Кусок и грани
-// угловых столбов, которые красятся вместе с ним, на одной стене — один
-// контур. Возвращает массивы мировых точек (замкнутые ломаные), чуть
-// вынесенные наружу от стены, чтобы линия не тонула в обшивке.
-function facadeSelectionOutlines(secId) {
+// Низ стен первого этажа (= верх фундамента) — от него считается высота в
+// системе стены.
+function _facadeBaseY() {
   const segs = (threeState && threeState.facadeSegs) || [];
-  const edges = _facadeWallEdges();
-  if (!segs.length || !edges.length) return [];
   let baseY = Infinity;
   for (const s of segs) {
     if (!/^f0:/.test(s.userData.segId || '')) continue;
     baseY = Math.min(baseY, new THREE.Box3().setFromObject(s).min.y);
   }
-  if (!isFinite(baseY)) baseY = 0;
-  const poly = (typeof _housePoly !== 'undefined' && _housePoly) ? _housePoly.corners : null;
-  const cx = poly ? poly.reduce((t, c) => t + c.x, 0) / poly.length : 0;
-  const cz = poly ? poly.reduce((t, c) => t + c.z, 0) / poly.length : 0;
-  const groups = new Map();          // host + стена → { e, flat[] }
-  for (const part of _facadeSecParts(secId)) {
-    const pts = _facadeMeshPoints(part.obj);
-    if (pts.length < 3) continue;
-    let e = _facadeWallOf(part.host === part.obj ? pts : _facadeMeshPoints(part.host), edges);
-    if (e && part.axis && Math.abs(part.axis === 'x' ? e.ux : e.uz) < 0.9) {
-      e = _facadeWallOf(pts, edges.filter(q => Math.abs(part.axis === 'x' ? q.ux : q.uz) >= 0.9)) || e;
-    }
-    if (!e) continue;
-    const key = part.host.uuid + '|' + e.id;
-    let gr = groups.get(key);
-    if (!gr) groups.set(key, gr = { e, flat: [] });
-    for (const p of pts) gr.flat.push({ x: (p.x - e.ax) * e.ux + (p.z - e.az) * e.uz, y: p.y - baseY });
-  }
+  return isFinite(baseY) ? baseY : 0;
+}
+
+// ── Поверхность стен (правка 2026-12-18) ─────────────────────────────────
+// Всё, что можно обшить, в системе своей стены: куски стен (вокруг проёмов
+// они уже нарезаны, фронтон — по скату), грани угловых столбов в плоскости
+// стены и пояса карниза мансарды. Каждый кусок — выпуклый многоугольник в
+// пределах стены (фронтон в сцене шире стены на свес карниза — обрезан).
+// Считается один раз на сборку сцены.
+function _facadeSurfaces() {
+  if (!threeState) return [];
+  if (threeState._facadeSurf) return threeState._facadeSurf;
   const out = [];
-  const OUT = 0.04;                  // м наружу от стены
-  for (const { e, flat } of groups.values()) {
-    const hull = _facadeClipX(_facadeHull(flat), 0, e.len);
-    if (hull.length < 3 || _facadePolyArea(hull) < 1e-4) continue;
-    // Наружная нормаль — от центра дома.
-    let nx = e.uz, nz = -e.ux;
-    const mx = e.ax + e.ux * e.len / 2, mz = e.az + e.uz * e.len / 2;
-    if ((mx - cx) * nx + (mz - cz) * nz < 0) { nx = -nx; nz = -nz; }
-    out.push(hull.map(q => new THREE.Vector3(
-      e.ax + e.ux * q.x + nx * OUT, baseY + q.y, e.az + e.uz * q.x + nz * OUT)));
+  const segs = threeState.facadeSegs || [];
+  const edges = _facadeWallEdges();
+  if (!segs.length || !edges.length) return (threeState._facadeSurf = out);
+  const baseY = _facadeBaseY();
+  const add = (obj, e, kind) => {
+    const pts = _facadeMeshPoints(obj);
+    if (!e || pts.length < 3) return;
+    const flat = pts.map(p => ({ x: (p.x - e.ax) * e.ux + (p.z - e.az) * e.uz, y: p.y - baseY }));
+    const poly = _facadeClipX(_facadeHull(flat), 0, e.len);
+    if (poly.length < 3 || _facadePolyArea(poly) < 1e-4) return;
+    const xs = poly.map(q => q.x), ys = poly.map(q => q.y);
+    out.push({ e, poly, kind, f0: /^f0:/.test(obj.userData.segId || ''),
+               box: { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) },
+               segId: obj.userData.segId || null });
+  };
+  for (const sg of segs) add(sg, _facadeWallOf(_facadeMeshPoints(sg), edges), 'seg');
+  for (const p of (threeState.facadePillars || [])) {
+    if (p.userData.facadeFollow) { add(p, _facadeWallOf(_facadeMeshPoints(p), edges), 'band'); continue; }
+    // Грань столба в плоскости стены вдоль X ('x') и вдоль Z ('z'); грань во
+    // внутреннем углу Г-образного дома снаружи не видна — её нет.
+    for (const axis of ['x', 'z']) {
+      if (_facadePillarFaceHidden(p, axis)) continue;
+      const cand = edges.filter(q => Math.abs(axis === 'x' ? q.ux : q.uz) >= 0.9);
+      add(p, _facadeWallOf(_facadeMeshPoints(p), cand), 'pillar');
+    }
   }
+  return (threeState._facadeSurf = out);
+}
+
+// Наружная нормаль стены (в плане): та сторона, с которой точка у середины
+// стены лежит вне контура дома.
+function _facadeWallNormal(e) {
+  const poly = (typeof _housePoly !== 'undefined' && _housePoly) ? _housePoly.corners : null;
+  let nx = e.uz, nz = -e.ux;
+  if (poly && poly.length >= 3) {
+    const mx = e.ax + e.ux * e.len / 2 + nx * 0.05, mz = e.az + e.uz * e.len / 2 + nz * 0.05;
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i], b = poly[j];
+      if ((a.z > mz) !== (b.z > mz) && mx < (b.x - a.x) * (mz - a.z) / (b.z - a.z) + a.x) inside = !inside;
+    }
+    if (inside) { nx = -nx; nz = -nz; }
+  }
+  return { x: nx, z: nz };
+}
+
+// Стена для редактора: ребро, наружная нормаль, низ (baseY), верх всей
+// обшиваемой поверхности (top, с фронтоном) и верх первого этажа (top0).
+function facadeWallFrame(wallId) {
+  const e = _facadeWallEdges().find(q => q.id === wallId);
+  if (!e) return null;
+  const surf = _facadeSurfaces().filter(q => q.e.id === wallId);
+  const top = surf.length ? Math.max(...surf.map(q => q.box.y1)) : 0;
+  const f0 = surf.filter(q => q.f0);
+  const top0 = f0.length ? Math.max(...f0.map(q => q.box.y1)) : top;
+  return { e, n: _facadeWallNormal(e), baseY: _facadeBaseY(), top, top0, surf };
+}
+
+function _facadeWallToWorld(f, x, y, out) {
+  return new THREE.Vector3(f.e.ax + f.e.ux * x + f.n.x * (out || 0), f.baseY + y,
+                           f.e.az + f.e.uz * x + f.n.z * (out || 0));
+}
+
+// Стены, которые можно обшить (есть поверхность).
+function facadeWallFrames() {
+  const ids = [...new Set(_facadeSurfaces().map(q => q.e.id))];
+  return ids.map(facadeWallFrame).filter(Boolean);
+}
+
+// То, что от стен попало в рамки раздела: [{ ri, e, poly }] — куски
+// поверхности, обрезанные рамкой. Это и обшивка в сцене, и участки расчёта.
+function facadeRectParts(secId) {
+  const rects = (typeof facadeRects === 'function') ? facadeRects(secId || 'facade') : [];
+  if (!rects.length) return [];
+  const surf = _facadeSurfaces();
+  const out = [];
+  rects.forEach((r, ri) => {
+    for (const q of surf) {
+      if (q.e.id !== r.wallId) continue;
+      if (q.box.x1 <= r.x || q.box.x0 >= r.x + r.w || q.box.y1 <= r.y || q.box.y0 >= r.y + r.h) continue;
+      let poly = _facadeClipX(q.poly, r.x, r.x + r.w);
+      if (poly.length >= 3) poly = _facadeClipY(poly, r.y, r.y + r.h);
+      if (poly.length < 3 || _facadePolyArea(poly) < 1e-4) continue;
+      out.push({ ri, e: q.e, poly });
+    }
+  });
   return out;
+}
+
+// Площадь, которую обшивает одна рамка (м²) — для подписи в редакторе.
+function facadeRectNetArea(secId, ri) {
+  return facadeRectParts(secId).filter(p => p.ri === ri).reduce((a, p) => a + _facadePolyArea(p.poly), 0);
 }
 
 function facadePieces(secId, productId) {
-  const segs = (threeState && threeState.facadeSegs) || [];
-  const edges = _facadeWallEdges();
-  if (!segs.length || !edges.length) return [];
-  // Низ стен первого этажа = верх фундамента: от него считаем высоту.
-  let baseY = Infinity;
-  for (const s of segs) {
-    if (!/^f0:/.test(s.userData.segId || '')) continue;
-    baseY = Math.min(baseY, new THREE.Box3().setFromObject(s).min.y);
-  }
-  if (!isFinite(baseY)) baseY = 0;
   const mm = v => Math.round(v * 1000);
-  const out = [];
-  for (const part of _facadeSecParts(secId)) {
-    const pts = _facadeMeshPoints(part.obj);
-    if (pts.length < 3) continue;
-    // Стена грани столба — стена куска, за которым грань красится (тот же
-    // wallId); столб стоит на углу, и «ближайшее ребро» по нему неоднозначно.
-    let e = _facadeWallOf(part.host === part.obj ? pts : _facadeMeshPoints(part.host), edges);
-    if (e && part.axis && Math.abs(part.axis === 'x' ? e.ux : e.uz) < 0.9) {
-      e = _facadeWallOf(pts, edges.filter(q => Math.abs(part.axis === 'x' ? q.ux : q.uz) >= 0.9)) || e;
+  return facadeRectParts(secId).map(p => ({
+    wallId: p.e.id,
+    productId: productId || null,
+    vertices: p.poly.map(q => ({ x: mm(q.x), y: mm(q.y) })),
+  }));
+}
+
+// ── Рамки: место, наложение, стена «к камере» ────────────────────────────
+const FACADE_RECT_MIN = 0.2;    // м — меньше рамку не сжать
+const FACADE_SNAP = 0.1;        // м — шаг сетки на стене
+const FACADE_EDGE_SNAP = 0.15;  // м — ближе этого край прилипает к углу, проёму, этажу
+
+// Налезает ли рамка на другие рамки той же стены — своего раздела и второй
+// отделки (кусок стены обшивается одной из них).
+function facadeRectBlocked(r, secId, idx) {
+  for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
+    const list = facadeRects(sec);
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if ((sec === secId && i === idx) || o.wallId !== r.wallId) continue;
+      if (r.x < o.x + o.w - 1e-3 && r.x + r.w > o.x + 1e-3
+          && r.y < o.y + o.h - 1e-3 && r.y + r.h > o.y + 1e-3) return true;
     }
-    if (!e) continue;
-    const flat = pts.map(p => ({ x: (p.x - e.ax) * e.ux + (p.z - e.az) * e.uz, y: p.y - baseY }));
-    // Участок — только в пределах стены (правка 2026-12-01): фронтон в сцене
-    // расширен на свес карниза (shared/house-builder.js, чтобы с торца не было
-    // щели под крышей), и крайние его куски выходили за угол дома на 0,3 м —
-    // бэкенд отвечал «Участок выходит за стену». Под свесом обшивать нечего.
-    const hull = _facadeClipX(_facadeHull(flat), 0, e.len);
-    if (hull.length < 3 || _facadePolyArea(hull) < 1e-4) continue;
-    out.push({
-      wallId: e.id,
-      productId: productId || null,
-      vertices: hull.map(q => ({ x: mm(q.x), y: mm(q.y) })),
-    });
   }
-  return out;
+  return false;
+}
+
+// Стены по тому, насколько они смотрят на камеру (лучшая первой). Учитываются
+// только стены, обращённые к камере лицом.
+function facadeWallsByCamera() {
+  const cam = threeState && threeState.camera;
+  if (!cam) return facadeWallFrames();
+  const list = [];
+  for (const f of facadeWallFrames()) {
+    const c = _facadeWallToWorld(f, f.e.len / 2, f.top0 / 2, 0);
+    const v = cam.position.clone().sub(c);
+    v.y = 0;
+    const d = v.length();
+    if (d < 1e-6) continue;
+    const dot = (f.n.x * v.x + f.n.z * v.z) / d;
+    if (dot <= 0.05) continue;
+    list.push({ f, score: dot });
+  }
+  // Почти одинаково повёрнутые стены (у Г-образного дома их бывает две) —
+  // ближе к камере первой.
+  list.sort((a, b) => (Math.abs(a.score - b.score) > 0.05) ? b.score - a.score
+    : _facadeWallToWorld(a.f, a.f.e.len / 2, 0, 0).distanceTo(cam.position)
+      - _facadeWallToWorld(b.f, b.f.e.len / 2, 0, 0).distanceTo(cam.position));
+  return list.map(q => q.f);
+}
+
+// Новая рамка: на стене, лучше всего обращённой к камере, — весь первый этаж
+// этой стены; занят — верх (фронтон, второй этаж); и так по следующим стенам.
+// null — свободного места нет.
+function facadeNewRect(secId) {
+  for (const f of facadeWallsByCamera()) {
+    const cands = [{ wallId: f.e.id, x: 0, y: 0, w: f.e.len, h: f.top0 }];
+    if (f.top - f.top0 > 0.3) cands.push({ wallId: f.e.id, x: 0, y: f.top0, w: f.e.len, h: f.top - f.top0 });
+    for (const r of cands) {
+      if (r.w >= FACADE_RECT_MIN && r.h >= FACADE_RECT_MIN && !facadeRectBlocked(r, secId, -1)) return r;
+    }
+  }
+  return null;
+}
+
+// Прилипание края: к ближайшей цели в пределах FACADE_EDGE_SNAP, иначе к сетке.
+function _facadeSnap(v, targets) {
+  let best = null, bd = FACADE_EDGE_SNAP;
+  for (const t of targets) { const d = Math.abs(t - v); if (d < bd) { bd = d; best = t; } }
+  return best !== null ? best : Math.round(v / FACADE_SNAP) * FACADE_SNAP;
+}
+
+// Цели прилипания на стене: её края, верх этажа и всей стены, края кусков
+// (стороны проёмов, подоконники, перемычки, низ фронтона).
+function _facadeSnapTargets(f) {
+  const xs = new Set([0, f.e.len]), ys = new Set([0, f.top, f.top0]);
+  for (const q of f.surf) { xs.add(q.box.x0); xs.add(q.box.x1); ys.add(q.box.y0); if (q.kind !== 'seg' || q.box.y1 <= f.top0 + 1e-3) ys.add(q.box.y1); }
+  return { xs: [...xs], ys: [...ys] };
+}
+
+// Протяжка рамки: handle 'move' — целиком, 'bl'|'br'|'tl'|'tr' — угол (низ/верх,
+// лево/право в системе стены). start — рамка в начале протяжки, dx/dy — сдвиг
+// курсора по стене, м. Возвращает новую рамку (в пределах стены, с прилипанием).
+function facadeDragRect(handle, start, dx, dy) {
+  const f = facadeWallFrame(start.wallId);
+  if (!f) return { ...start };
+  const T = _facadeSnapTargets(f);
+  const W = f.e.len, H = f.top;
+  if (handle === 'move') {
+    let x = start.x + dx, y = start.y + dy;
+    // Прилипает тот край, что ближе к цели; иначе левый/нижний — к сетке.
+    const pick = (lo, size, targets) => {
+      let best = null, bd = FACADE_EDGE_SNAP;
+      for (const t of targets) {
+        if (Math.abs(t - lo) < bd) { bd = Math.abs(t - lo); best = t; }
+        if (Math.abs(t - (lo + size)) < bd) { bd = Math.abs(t - (lo + size)); best = t - size; }
+      }
+      return best !== null ? best : Math.round(lo / FACADE_SNAP) * FACADE_SNAP;
+    };
+    x = Math.min(Math.max(0, pick(x, start.w, T.xs)), Math.max(0, W - start.w));
+    y = Math.min(Math.max(0, pick(y, start.h, T.ys)), Math.max(0, H - start.h));
+    return { ...start, x, y };
+  }
+  let x0 = start.x, x1 = start.x + start.w, y0 = start.y, y1 = start.y + start.h;
+  if (handle === 'bl' || handle === 'tl') x0 = Math.min(x1 - FACADE_RECT_MIN, Math.max(0, _facadeSnap(x0 + dx, T.xs)));
+  else                                    x1 = Math.max(x0 + FACADE_RECT_MIN, Math.min(W, _facadeSnap(x1 + dx, T.xs)));
+  if (handle === 'bl' || handle === 'br') y0 = Math.min(y1 - FACADE_RECT_MIN, Math.max(0, _facadeSnap(y0 + dy, T.ys)));
+  else                                    y1 = Math.max(y0 + FACADE_RECT_MIN, Math.min(H, _facadeSnap(y1 + dy, T.ys)));
+  return { ...start, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+// Рамки после пересборки дома (сменили площадь, высоту этажа): стена могла
+// укоротиться — рамка поджимается в её пределы; стены не стало — рамка уходит.
+function _facadeFitRects() {
+  for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
+    const list = facadeRects(sec);
+    for (let i = list.length - 1; i >= 0; i--) {
+      const r = list[i], f = facadeWallFrame(r.wallId);
+      if (!f || !(f.top > 0)) { list.splice(i, 1); continue; }
+      const x0 = Math.max(0, Math.min(r.x, f.e.len - FACADE_RECT_MIN)), y0 = Math.max(0, Math.min(r.y, f.top - FACADE_RECT_MIN));
+      const x1 = Math.min(f.e.len, Math.max(r.x + r.w, x0 + FACADE_RECT_MIN)), y1 = Math.min(f.top, Math.max(r.y + r.h, y0 + FACADE_RECT_MIN));
+      Object.assign(r, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+  }
+}
+
+// Старые проекты (до 2026-12-18) хранили выбор кусками стен (wallZones). При
+// первой сборке сцены куски переводятся в рамки: если выбранные куски одной
+// стены покрывают её габарит без пропусков — одна рамка на габарит (проёмы
+// внутри вырежутся сами), иначе рамка на каждый кусок, склеенные по общим
+// сторонам. Край у угла дома дотягивается до угла: столб красился вместе с
+// соседним куском.
+function _facadeLegacyToRects() {
+  const secs = (typeof FACADE_SECS !== 'undefined') ? FACADE_SECS : ['facade'];
+  const surf = _facadeSurfaces();
+  for (const sec of secs) {
+    const zones = (typeof facadeZones === 'function') ? facadeZones(sec) : {};
+    const ids = Object.keys(zones);
+    if (!ids.length) continue;
+    const byWall = new Map();
+    for (const q of surf) {
+      if (q.kind !== 'seg' || !zones[q.segId]) continue;
+      if (!byWall.has(q.e.id)) byWall.set(q.e.id, []);
+      byWall.get(q.e.id).push(q);
+    }
+    const rects = facadeRects(sec);
+    for (const [wallId, list] of byWall) {
+      const e = list[0].e;
+      const bb = { x0: Math.min(...list.map(q => q.box.x0)), x1: Math.max(...list.map(q => q.box.x1)),
+                   y0: Math.min(...list.map(q => q.box.y0)), y1: Math.max(...list.map(q => q.box.y1)) };
+      const inside = q => { const cx = (q.box.x0 + q.box.x1) / 2, cy = (q.box.y0 + q.box.y1) / 2;
+        return cx > bb.x0 && cx < bb.x1 && cy > bb.y0 && cy < bb.y1; };
+      const full = surf.every(q => q.e.id !== wallId || q.kind !== 'seg' || !inside(q) || zones[q.segId]);
+      let out = full ? [{ x: bb.x0, y: bb.y0, w: bb.x1 - bb.x0, h: bb.y1 - bb.y0 }]
+                     : list.map(q => ({ x: q.box.x0, y: q.box.y0, w: q.box.x1 - q.box.x0, h: q.box.y1 - q.box.y0 }));
+      // Склейка соседних прямоугольников с общей стороной.
+      const E = 0.01;
+      for (let merged = true; merged;) {
+        merged = false;
+        for (let a = 0; a < out.length && !merged; a++) for (let b = a + 1; b < out.length && !merged; b++) {
+          const A = out[a], B = out[b];
+          const rowY = Math.abs(A.y - B.y) < E && Math.abs(A.h - B.h) < E
+                    && (Math.abs(A.x + A.w - B.x) < E || Math.abs(B.x + B.w - A.x) < E);
+          const colX = Math.abs(A.x - B.x) < E && Math.abs(A.w - B.w) < E
+                    && (Math.abs(A.y + A.h - B.y) < E || Math.abs(B.y + B.h - A.y) < E);
+          if (!rowY && !colX) continue;
+          const x0 = Math.min(A.x, B.x), y0 = Math.min(A.y, B.y);
+          out[a] = { x: x0, y: y0, w: Math.max(A.x + A.w, B.x + B.w) - x0, h: Math.max(A.y + A.h, B.y + B.h) - y0 };
+          out.splice(b, 1);
+          merged = true;
+        }
+      }
+      for (const r of out) {
+        if (r.x < 0.3) { r.w += r.x; r.x = 0; }
+        if (r.x + r.w > e.len - 0.3) r.w = e.len - r.x;
+        rects.push({ wallId, ...r });
+      }
+    }
+    if (sec === 'facade2') S.wallZones2 = {}; else S.wallZones = {};
+  }
 }
 
 // (Пикинг сегментов кликом в 3D удалён — выбор ведётся ТОЛЬКО на плане
