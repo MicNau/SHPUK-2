@@ -18,8 +18,10 @@ const D_SIDEBAR_ITEMS = [
   { id: 'steps',         lbl: 'Ступени',             hasEditor: true  },
   { id: 'paths',         lbl: 'Дорожки',             hasEditor: true  },
   { id: 'fence',         lbl: 'Забор',               hasEditor: true  },
-  { id: 'facade',        lbl: 'Отделка фасада 1',    hasEditor: true },
-  { id: 'facade2',       lbl: 'Отделка фасада 2',    hasEditor: true },
+  { id: 'facade',        lbl: 'Отделка фасада',      hasEditor: true },
+  // Вторая отделка убрана из меню (правка 2026-12-18): у каждой рамки свой
+  // товар, и «Ещё одна» заменяет её. Старые проекты с ней сливаются в одну.
+  { id: 'facade2',       lbl: 'Отделка фасада 2',    hasEditor: true, hidden: true },
   { id: 'beds',          lbl: 'Грядки',              hasEditor: true  },
   { id: 'furniture',     lbl: 'Садовая мебель',      hasEditor: true  },
   // Убран из интерфейса (правка 2026-09-26). Код раздела оставлен: снимки
@@ -329,6 +331,8 @@ function _dResetAllConfigurations() {
   S.activeFurniture = null;
   S.wallZones = {};   // выбор сегментов фасада привязан к контуру дома
   S.wallZones2 = {};
+  S.facadeRects = { facade: [], facade2: [] };   // рамки отделки — тоже (стены другие)
+  S.facadeActive = { facade: null, facade2: null };
   S.mats = {};
   S.elementMat = {};
   S.estimate = {};
@@ -942,16 +946,20 @@ const D_SECTION_UI = {
       { lbl: 'Удалить всё',       fn: "dResetSection('furniture')" },
     ],
   },
+  // Отделка фасада рамками (правка 2026-12-18): «Ещё одна» ставит рамку на
+  // стену, лучше всего обращённую к камере.
   facade2: {
     actions: [
-      { lbl: 'Сбросить',    fn: "dFacadeClear('facade2')" },
-      { lbl: 'Удалить всё', fn: "dResetSection('facade2')" },
+      { lbl: 'Ещё одна',          fn: "dFacadeAddRect('facade2')" },
+      { lbl: 'Удалить выбранную', fn: 'dDeleteSelected()', sel: true },
+      { lbl: 'Удалить всё',       fn: "dResetSection('facade2')" },
     ],
   },
   facade: {
     actions: [
-      { lbl: 'Сбросить',    fn: "dFacadeClear('facade')" },
-      { lbl: 'Удалить всё', fn: "dResetSection('facade')" },
+      { lbl: 'Ещё одна',          fn: "dFacadeAddRect('facade')" },
+      { lbl: 'Удалить выбранную', fn: 'dDeleteSelected()', sel: true },
+      { lbl: 'Удалить всё',       fn: "dResetSection('facade')" },
     ],
   },
 };
@@ -973,6 +981,7 @@ function _dSectionUiHtml(secId) {
 function _dSyncSectionActions() {
   const has = (typeof e3dSelectedIdx === 'function') && e3dSelectedIdx() !== null;
   document.querySelectorAll('#d-sb-accordion .needs-sel').forEach(b => { b.disabled = !has; });
+  if (dActiveItem === 'facade' || dActiveItem === 'facade2') _dSyncApplyButtons();
   // Ползунки размеров — у выбранного блока террасы.
   if (dActiveItem === 'terrace') _dSyncTerraceSize();
 }
@@ -986,6 +995,15 @@ function dDeleteSelected() {
   else if (sec === 'steps')     delActiveSteps();
   else if (sec === 'beds')      delActiveBed();
   else if (sec === 'furniture') delActiveFurniture();
+  else if (sec === 'facade' || sec === 'facade2') {
+    const i = facadeActiveIdx(sec);
+    if (i !== null) {
+      facadeRects(sec).splice(i, 1);
+      setFacadeActiveIdx(sec, null);
+      if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
+      _dSyncSummaryBtn();
+    }
+  }
   else if (S.pts && S.pts[sec]) delLinePoint(sec);
   if (typeof e3dSync === 'function') e3dSync();
   _dSyncSectionActions();
@@ -1071,19 +1089,58 @@ function _dRenderSidebar() {
 }
 
 // ══════════════════════════════════════════════
-// ОТДЕЛКА ФАСАДА — выбор кликом по самим стенам в 3D (editor3d.js, kind
-// 'facade'): мультивыбор, повторный клик снимает, доступны все этажи. Раньше
-// выбор шёл на плане и только по первому этажу. Кнопки «выбрать всё» нет —
-// по ТЗ она не нужна.
+// ОТДЕЛКА ФАСАДА — рамками на стенах в 3D (editor3d.js, kind 'facade'; правка
+// 2026-12-18, заказчик). Рамка ведёт себя как прямоугольник террасы: тянется за
+// тело и углы, края прилипают к углам дома, проёмам и этажам. Обшивается то,
+// что от стены попало в рамку, — проёмы и место над скатом фронтона
+// вырезаются сами (facadeRectParts в viewer3d-core.js). Раньше выбирались
+// куски стен кликом, ещё раньше — на плане.
 // ══════════════════════════════════════════════
 
-// «Сбросить» — снять отделку со всех сегментов СВОЕГО раздела: отделок две, и
-// вторая от кнопки первой страдать не должна.
-function dFacadeClear(secId) {
+// «Ещё одна» — новая рамка отделки на стене, лучше всего обращённой к камере
+// (весь первый этаж этой стены; занят — верх, дальше — следующие стены).
+function _dFacadeAdd(secId) {
+  const r = (typeof facadeNewRect === 'function') ? facadeNewRect(secId) : null;
+  if (!r) return false;
+  const list = facadeRects(secId);
+  // Товар — как у выбранной рамки: обшивают обычно одной доской, а сменить
+  // товар у новой рамки — одно нажатие в каталоге.
+  const i = facadeActiveIdx(secId);
+  const prev = i !== null ? list[i] : (list.length ? list[list.length - 1] : null);
+  r.pid = prev ? (prev.pid || null) : ((S.estimate && S.estimate[secId] && S.estimate[secId].id) || null);
+  r.color = prev ? (prev.color || null) : null;
+  list.push(r);
+  setFacadeActiveIdx(secId, list.length - 1);
+  return true;
+}
+
+// Первая рамка раздела, отложенная до сборки сцены (_dSeedSection). Зовёт
+// _applyFacadeSelection (viewer3d-core.js) — она же затем кладёт обшивку.
+let _dFacadeSeedPending = null;
+function _dFacadeSeedRetry() {
+  const sec = _dFacadeSeedPending;
+  if (!sec) return;
+  _dFacadeSeedPending = null;
+  if (dActiveItem !== sec || facadeRects(sec).length) return;
+  if (_dFacadeAdd(sec)) {
+    setTimeout(() => {
+      if (typeof e3dSync === 'function') e3dSync();
+      _dSyncSectionActions();
+      _dSyncSummaryBtn();
+    }, 0);
+  }
+}
+
+function dFacadeAddRect(secId) {
   const sec = secId || dActiveItem || 'facade';
-  if (sec === 'facade2') S.wallZones2 = {}; else S.wallZones = {};
+  if (!_dFacadeAdd(sec)) {
+    dToast('На стене, которая смотрит на вас, свободного места нет — поверните вид к другой стене');
+    return;
+  }
   if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
   if (typeof e3dSync === 'function') e3dSync();
+  _dSyncSectionActions();
+  _dSyncSummaryBtn();
 }
 
 // ── Delete (×) button — сбросить настройки конкретной позиции ──
@@ -1097,8 +1154,8 @@ function dDeleteItem(secId) {
   if (RECT_SECTIONS[secId]) { secRects(secId).length = 0; setSecActiveIdx(secId, null); }
   if (secId === 'steps')   { S.stepsList = [{ ...DEFAULT_STEPS_RECT }]; S.activeSteps = 0; }
   if (secId === 'beds')    { S.beds = []; S.activeBed = null; }
-  if (secId === 'facade')   { S.wallZones = {}; }
-  if (secId === 'facade2')  { S.wallZones2 = {}; }
+  if (secId === 'facade')   { S.wallZones = {}; facadeRects('facade').length = 0; setFacadeActiveIdx('facade', null); }
+  if (secId === 'facade2')  { S.wallZones2 = {}; facadeRects('facade2').length = 0; setFacadeActiveIdx('facade2', null); }
   if (secId === 'furniture') { S.furniture = []; S.activeFurniture = null; }
   S.sections = S.sections.filter(s => s !== secId);
   if (S.mats && S.mats[secId]) delete S.mats[secId];
@@ -1507,8 +1564,11 @@ function dResetSection(secId) {
   if (secId === 'steps')     { S.stepsList = [{ ...DEFAULT_STEPS_RECT }]; S.activeSteps = 0; }
   if (secId === 'beds')      { S.beds = []; S.activeBed = null; }
   if (secId === 'furniture') { S.furniture = []; S.activeFurniture = null; }
-  if (secId === 'facade')    S.wallZones = {};
-  if (secId === 'facade2')   S.wallZones2 = {};
+  if (secId === 'facade' || secId === 'facade2') {
+    if (secId === 'facade2') S.wallZones2 = {}; else S.wallZones = {};
+    facadeRects(secId).length = 0;
+    setFacadeActiveIdx(secId, null);
+  }
   if (secId === 'fence')     S.fenceGate = null;
   if (secId === 'beds')      S.bedFilters = { h: [], mount: [] };
   if (secId === 'pool_terrace') S.pool = null;
@@ -1587,7 +1647,7 @@ function _dSectionHasContent(secId) {
   if (secId === 'beds')      return (S.beds || []).length > 0;
   if (secId === 'furniture') return (S.furniture || []).length > 0;
   if (secId === 'facade' || secId === 'facade2') {
-    return Object.keys(facadeZones(secId)).length > 0;
+    return facadeRects(secId).length > 0 || Object.keys(facadeZones(secId)).length > 0;
   }
   if (S.pts && S.pts[secId]) return S.pts[secId].length > 0;
   return true;
@@ -1617,6 +1677,14 @@ function _dSeedSection(secId, fresh) {
     return;
   }
   if (secId === 'railing') { _railingSync(); return; }
+  // Отделка фасада: первая рамка — на стене, лучше всего обращённой к камере.
+  if ((secId === 'facade' || secId === 'facade2') && !facadeRects(secId).length
+      && !Object.keys(facadeZones(secId)).length) {
+    // Сцены ещё нет (на телефоне вид собирается, когда раздел уже открыт) —
+    // рамка встанет сразу после сборки (_dFacadeSeedRetry).
+    if (!_dFacadeAdd(secId)) _dFacadeSeedPending = secId;
+    return;
+  }
   // Дорожки и забор заготовки НЕ получают: линия рисуется кликами по земле
   // (клик — начало отрезка, второй клик — конец), см. editor3d.js.
 }
@@ -2416,12 +2484,23 @@ function _applySampleTo(secId, sample) {
     // ещё один. Точек размещения больше нет.
     _assignFurnitureProduct(sample);
   } else if (secId === 'facade' || secId === 'facade2') {
-    // Фасад: материал панелей ложится на выбранные сегменты СВОЕГО раздела
-    // (facadeZones) без пересборки сцены. Отделок две, и у каждой свой материал,
-    // поэтому «пустой выбор = весь фасад» больше не действует: вторая отделка
-    // залила бы собой всё.
-    S.elementMat[secId] = sample.textures ? { textures: sample.textures }
+    // Фасад: товар у каждой рамки свой (правка 2026-12-18) — ложится на
+    // ВЫБРАННУЮ рамку (r.pid), текстуры — в общий кэш FACADE_MATS. При открытии
+    // проекта по ссылке (_dRestoring) рамки уже знают свой товар — только кэш.
+    // S.elementMat[secId] — последний выбранный товар: по нему смета понимает,
+    // что товары выбраны.
+    S.elementMat[secId] = sample.textures ? { textures: sample.textures, productId: sample.id || null }
                               : (sample.color ? { color: sample.color } : null);
+    if (sample.id && typeof FACADE_MATS !== 'undefined') {
+      FACADE_MATS[sample.id] = sample.textures ? { textures: sample.textures, name: sample.name || '' }
+                                               : (sample.color ? { color: sample.color, name: sample.name || '' } : null);
+    }
+    if (!_dRestoring) {
+      const i = facadeActiveIdx(secId);
+      const r = i !== null ? facadeRects(secId)[i] : null;
+      if (r) { r.pid = sample.id || null; r.color = sample.id ? null : (sample.color || null); }
+      else if (facadeRects(secId).length) dToast('Выберите рамку, к которой применить товар');
+    }
     if (typeof _applyFacadeSelection === 'function' && typeof threeState !== 'undefined' && threeState) {
       _applyFacadeSelection();
     }
@@ -2435,8 +2514,13 @@ function _applySampleTo(secId, sample) {
 // Раньше восстанавливалась одна строка сметы, и вся геометрия строилась в
 // запасной серый цвет (баг 2026-09-20). Разделы грузятся параллельно; сцена
 // пересобирается ОДИН раз в конце, а не на каждый товар.
-async function dRestoreProducts(byId, furnitureIds) {
+// Идёт восстановление проекта: товары фасада тогда только кладутся в кэш —
+// у рамок товар уже записан (см. _applySampleTo).
+let _dRestoring = false;
+
+async function dRestoreProducts(byId, furnitureIds, facadeIds) {
   const jobs = [];
+  _dRestoring = true;
   for (const secId of Object.keys(byId || {})) {
     const pid = byId[secId];
     if (!pid) continue;
@@ -2445,6 +2529,17 @@ async function dRestoreProducts(byId, furnitureIds) {
       // Мебель ставится не так: у неё товар лежит в самом предмете (ниже).
       if (secId === 'furniture') return;
       _applySampleTo(secId, _sampleFromProduct(product));
+    }));
+  }
+  // Отделка фасада: у каждой рамки свой товар — грузим все и кладём в кэш
+  // текстур (FACADE_MATS), рамки найдут их по своему pid.
+  for (const pid of [...new Set((facadeIds || []).filter(Boolean))]) {
+    if (Object.values(byId || {}).includes(pid)) continue;   // уже грузится выше
+    jobs.push(_loadProduct(pid).then(product => {
+      if (!product || typeof FACADE_MATS === 'undefined') return;
+      const sm = _sampleFromProduct(product);
+      FACADE_MATS[pid] = sm.textures ? { textures: sm.textures, name: sm.name || '' }
+                                     : (sm.color ? { color: sm.color, name: sm.name || '' } : null);
     }));
   }
   // Мебель: у каждого предмета свой товар, и ему нужен modelUrl, иначе вместо
@@ -2456,7 +2551,7 @@ async function dRestoreProducts(byId, furnitureIds) {
       if (product) models[pid] = { id: product.id, name: product.name || '', modelUrl: product.modelUrl || '' };
     }));
   }
-  await Promise.all(jobs);
+  try { await Promise.all(jobs); } finally { _dRestoring = false; }
   for (const f of (S.furniture || [])) {
     const m = f.product && models[f.product.id];
     if (m) f.product = { ...m };
@@ -3255,8 +3350,26 @@ function _productThumbStyle(p) {
 // Товар уже применён к активному элементу? По нему кнопка «Применить» гаснет.
 function _isProductApplied(pid) {
   const el = dActiveItem;
+  // Фасад: «Применено» — товар ВЫБРАННОЙ рамки (у рамок он свой).
+  if (el === 'facade' || el === 'facade2') {
+    const i = facadeActiveIdx(el);
+    const r = i !== null ? facadeRects(el)[i] : null;
+    return !!(r && r.pid === pid);
+  }
   const em = el && S.elementMat ? S.elementMat[el] : null;
   return !!(em && em.productId === pid);
+}
+
+// Кнопки «Применить» карточек — по выбранной рамке фасада (выбор меняется в
+// сцене без перерисовки каталога).
+function _dSyncApplyButtons() {
+  document.querySelectorAll('#d-mat-list .d-mat-btn-apply').forEach(b => {
+    const m = /dApplyRealMat\(event,\s*'?([^)']+)'?\)/.exec(b.getAttribute('onclick') || '');
+    if (!m) return;
+    const pid = isNaN(+m[1]) ? m[1] : +m[1];
+    const on = _isProductApplied(pid);
+    b.disabled = on;
+  });
 }
 
 function _dRenderRealResults(allProducts) {
@@ -4050,7 +4163,8 @@ function _projectObjects() {
   for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
     if (!S.sections.includes(sec)) continue;
     if (typeof facadePieces !== 'function') break;
-    const pieces = facadePieces(sec, _elementProductId(sec));
+    // Товар — у каждой рамки свой; рамка без товара — доска по умолчанию (null).
+    const pieces = facadePieces(sec, null);
     if (!pieces.length) continue;
     const o = { type: CalculationType.FACADE, name: lbl(sec), pieces };
     const walls = (typeof facadeWalls === 'function') ? facadeWalls() : [];
