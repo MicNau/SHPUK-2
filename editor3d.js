@@ -559,11 +559,12 @@ function e3dSync() {
     // Контур рисуется с проверкой глубины: рамки на дальних стенах не должны
     // просвечивать сквозь дом. Ручки — поверх всего, но только у стены, которая
     // смотрит на камеру.
-    const hasMat = !!(S.elementMat && S.elementMat[sec]);
-    const parts = hasMat ? [] : facadeRectParts(sec);
+    // Товар у каждой рамки свой: залита та, у которой его ещё нет.
+    const parts = facadeRectParts(sec);
     facadeRects(sec).forEach((r, i) => {
       const f = facadeWallFrame(r.wallId);
-      if (!f) return;
+      if (!f || !(r.w > 0) || !(r.h > 0)) return;
+      const hasMat = !!facadeRectMat(r);
       const col = i === sel ? E3D_COL_SEL : E3D_COL_IDLE;
       const W = (x, y) => _facadeWallToWorld(f, x, y, E3D_WALL_OUT);
       const ring = [W(r.x, r.y), W(r.x + r.w, r.y), W(r.x + r.w, r.y + r.h), W(r.x, r.y + r.h)];
@@ -573,7 +574,7 @@ function e3dSync() {
       line.renderOrder = 999;
       g.add(line);
       if (!_e3dWallFacing(f)) return;
-      for (const part of parts) {
+      for (const part of (hasMat ? [] : parts)) {
         if (part.ri !== i) continue;
         const m = _facadePolyMesh(part.e, part.poly, E3D_WALL_OUT * 0.5, new THREE.MeshBasicMaterial({
           color: col, transparent: true, opacity: i === sel ? 0.28 : 0.18, depthWrite: false,
@@ -656,7 +657,7 @@ function _e3dSyncOverlay() {
       // Рамка: ширина × высота и площадь, которая уйдёт в смету (без проёмов).
       facadeRects(sec).forEach((r, i) => {
         const f = facadeWallFrame(r.wallId);
-        if (!f || !_e3dWallFacing(f)) return;    // рамка на дальней стене — без подписи
+        if (!f || !(r.w > 0) || !_e3dWallFacing(f)) return;    // рамка на дальней стене — без подписи
         const net = facadeRectNetArea(sec, i);
         const W = (x, y) => _facadeWallToWorld(f, x, y, E3D_WALL_OUT);
         _e3dLabels.push({ text: `${_fmtM3d(r.w)} × ${_fmtM3d(r.h)}  ·  ${net.toFixed(1)} м²`,
@@ -838,6 +839,7 @@ function _e3dFacadeHit(ev) {
   }
   let best = null;
   rects.forEach((r, i) => {
+    if (!(r.w > 0)) return;
     const f = facadeWallFrame(r.wallId);
     const loc = f && _e3dWallLocal(ray, f);
     if (!loc || !loc.front) return;
@@ -849,11 +851,23 @@ function _e3dFacadeHit(ev) {
   return best;
 }
 
+// Рамки раздела на начало протяжки: подрезка считается от них, поэтому если
+// утащить рамку обратно, подрезанные соседи вернутся к прежнему размеру.
 function _e3dFacadeDragStart(hit) {
-  const r = facadeRects(E3D.sec)[hit.idx];
+  const list = facadeRects(E3D.sec);
+  const r = list[hit.idx];
   if (!r) return null;
   setFacadeActiveIdx(E3D.sec, hit.idx);
-  return { ...hit, from: { x: hit.loc.x, y: hit.loc.y }, start: { ...r } };
+  return { ...hit, from: { x: hit.loc.x, y: hit.loc.y }, start: { ...r }, snap: list.map(o => ({ ...o })) };
+}
+
+// Конец протяжки: рамки, которые целиком накрыты (w = 0), убираются; выбранной
+// остаётся протянутая.
+function _e3dFacadeDragEnd(d) {
+  const list = facadeRects(E3D.sec);
+  const keep = list[d.idx];
+  for (let i = list.length - 1; i >= 0; i--) if (!(list[i].w > 0) || !(list[i].h > 0)) list.splice(i, 1);
+  setFacadeActiveIdx(E3D.sec, keep ? list.indexOf(keep) : null);
 }
 
 function _e3dFacadeDragMove(ev) {
@@ -864,11 +878,17 @@ function _e3dFacadeDragMove(ev) {
   const loc = _e3dWallLocal(_e3dSetRay(ev), f);
   if (!loc) return;
   const nr = facadeDragRect(d.handle, d.start, loc.x - d.from.x, loc.y - d.from.y);
-  // Рамки одной стены не налезают друг на друга — ни своего раздела, ни второй
-  // отделки: кусок стены обшивается чем-то одним.
-  if (facadeRectBlocked(nr, sec, d.idx)) { _e3dToastOnce('Рамки отделки не должны накладываться'); return; }
   if (nr.x === r.x && nr.y === r.y && nr.w === r.w && nr.h === r.h) return;
   Object.assign(r, nr);
+  // Наползли на соседнюю рамку — она подрезается (правка 2026-12-18; раньше
+  // рамка упиралась). Кусок стены обшивается чем-то одним. Целиком накрытая
+  // рамка пропадает (w = 0) и удаляется по окончании протяжки.
+  const list = facadeRects(sec);
+  d.snap.forEach((o, i) => {
+    if (i === d.idx || !list[i]) return;
+    const t = facadeTrimRect(o, nr);
+    Object.assign(list[i], t || { ...o, w: 0, h: 0 });
+  });
   if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
   e3dSync();
 }
@@ -1272,7 +1292,13 @@ function _e3dOnUp(ev) {
     // Перетаскивание закончено — досчитываем сцену набело. Рамке фасада
     // пересборка не нужна: обшивка уже переложена на ходу.
     if (drag && drag.kind !== 'frect' && typeof onParamChange === 'function') onParamChange();
-    if (drag && drag.kind === 'frect' && typeof _dSyncSummaryBtn === 'function') _dSyncSummaryBtn();
+    if (drag && drag.kind === 'frect') {
+      _e3dFacadeDragEnd(drag);
+      if (typeof _applyFacadeSelection === 'function') _applyFacadeSelection();
+      e3dSync();
+      if (typeof _dSyncSectionActions === 'function') _dSyncSectionActions();
+      if (typeof _dSyncSummaryBtn === 'function') _dSyncSummaryBtn();
+    }
     // Телефон: объект передвинут — настройки уезжают вниз, вид на весь экран.
     if (drag && typeof mAfterSetting === 'function') mAfterSetting();
     return;                                   // без объекта это было вращение камеры

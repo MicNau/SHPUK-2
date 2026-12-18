@@ -137,7 +137,9 @@ function buildProjectSnapshot() {
     const zones = (typeof facadeZones === 'function') ? facadeZones(sec) : {};
     const rects = (typeof facadeRects === 'function') ? facadeRects(sec) : [];
     const mm = v => Math.round(v * 1000);
-    const ids = [...rects.map(r => ['rect', r.wallId, mm(r.x), mm(r.y), mm(r.w), mm(r.h)].join(':')),
+    // У каждой рамки свой товар (правка 2026-12-18) — его id седьмым полем.
+    const ids = [...rects.map(r => ['rect', r.wallId, mm(r.x), mm(r.y), mm(r.w), mm(r.h)]
+                   .concat(r.pid ? [r.pid] : []).join(':')),
                  ...Object.keys(zones)];
     if (!ids.length) continue;
     const prod = _pioProduct(sec);
@@ -179,6 +181,7 @@ function applyProjectSnapshot(snap) {
   // см. _pioProductIds и dRestoreProducts.
   _pioProductIds = {};
   _pioFurnitureIds = [];
+  _pioFacadeIds = [];
   const useProduct = (sec, p) => {
     if (!p) return;
     if (p.productId) {
@@ -246,22 +249,27 @@ function applyProjectSnapshot(snap) {
     for (const f of S.furniture) if (f.product) _pioFurnitureIds.push(f.product.id);
     if (!S.sections.includes('furniture')) S.sections.push('furniture');
   }
+  // Отделка фасада одна (правка 2026-12-18): рамки «Отделки фасада 2» из
+  // старых проектов уходят в неё же со своим товаром.
+  facadeRects('facade').length = 0;
+  setFacadeActiveIdx('facade', null);
   for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
     const src = el[sec];
     if (!src) continue;
     const zones = {};
-    const rects = [];
+    const secPid = (src.product && src.product.productId) || null;
     for (const id of (src.segments || [])) {
-      const m = /^rect:(\d+):(-?\d+):(-?\d+):(\d+):(\d+)$/.exec(String(id));
-      if (m) rects.push({ wallId: +m[1], x: +m[2] / 1000, y: +m[3] / 1000, w: +m[4] / 1000, h: +m[5] / 1000 });
-      else zones[id] = true;               // старый проект: куски переведутся в рамки при сборке сцены
+      const m = /^rect:(\d+):(-?\d+):(-?\d+):(\d+):(\d+)(?::([\w-]+))?$/.exec(String(id));
+      if (m) {
+        const pid = m[6] ? (isNaN(+m[6]) ? m[6] : +m[6]) : secPid;
+        facadeRects('facade').push({ wallId: +m[1], x: +m[2] / 1000, y: +m[3] / 1000, w: +m[4] / 1000, h: +m[5] / 1000,
+                                     pid, color: pid ? null : ((src.product && src.product.color) || null) });
+        if (pid) _pioFacadeIds.push(pid);
+      } else zones[id] = true;             // старый проект: куски переведутся в рамки при сборке сцены
     }
     if (sec === 'facade2') S.wallZones2 = zones; else S.wallZones = zones;
-    const list = facadeRects(sec);
-    list.length = 0;
-    list.push(...rects);
-    setFacadeActiveIdx(sec, null);
-    if (!S.sections.includes(sec)) S.sections.push(sec);
+    if (secPid) _pioFacadeIds.push(secPid);
+    if (!S.sections.includes('facade')) S.sections.push('facade');
     useProduct(sec, src.product);
   }
   return true;
@@ -275,6 +283,7 @@ let _pioPendingFloors = null;
 // (текстуры, модель, характеристики) догружаются с бэкенда после применения.
 let _pioProductIds = {};
 let _pioFurnitureIds = [];
+let _pioFacadeIds = [];      // товары рамок отделки фасада (у каждой рамки свой)
 
 function pioApplyPendingFloors() {
   if (!_pioPendingFloors || !_pioPendingFloors.length) return false;
@@ -519,7 +528,7 @@ async function pioRestoreFromUrl() {
   // модели и характеристики приезжают следом и запускают пересборку. Ждать их до
   // показа нельзя — каталог отвечает не мгновенно.
   if (typeof dRestoreProducts === 'function') {
-    try { await dRestoreProducts(_pioProductIds, _pioFurnitureIds); }
+    try { await dRestoreProducts(_pioProductIds, _pioFurnitureIds, _pioFacadeIds); }
     catch (e) { console.warn('[project] товары не восстановились', e); }
   }
   return true;

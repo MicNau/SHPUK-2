@@ -2008,6 +2008,23 @@ function _facadeFaceGroups(mesh) {
 // выбранных кусков.
 function _facadePanelMaterial(secId) {
   const em = (typeof S !== 'undefined' && S.elementMat) ? S.elementMat[secId || 'facade'] : null;
+  return _facadePanelMaterialFrom(em);
+}
+
+// Товары отделки, загруженные за сессию: productId → { textures | color, name }.
+// У рамки хранится только id товара (r.pid) — он и уходит в снимок проекта и в
+// расчёт; текстуры берутся отсюда (кладёт nav-desktop.js при выборе товара и
+// при открытии проекта по ссылке).
+const FACADE_MATS = {};
+
+function facadeRectMat(r) {
+  if (!r) return null;
+  if (r.pid && FACADE_MATS[r.pid]) return FACADE_MATS[r.pid];
+  if (r.color) return { color: r.color };
+  return null;
+}
+
+function _facadePanelMaterialFrom(em) {
   if (!em) return null;
   const env = threeState.envMap || null;
   const m = new THREE.MeshStandardMaterial({
@@ -2059,13 +2076,27 @@ function _applyFacadeSelection() {
   group.name = 'facadeCladding';
   root.updateMatrixWorld(true);
   const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  // Материал у каждой рамки свой (правка 2026-12-18): товар рамки → текстуры
+  // из FACADE_MATS; рамки с одним товаром делят один материал.
+  const byKey = new Map();
+  const matOf = r => {
+    const em = facadeRectMat(r);
+    if (!em) return null;
+    const key = r.pid ? 'p' + r.pid : 'c' + em.color;
+    if (!byKey.has(key)) {
+      const m = _facadePanelMaterialFrom(em);
+      byKey.set(key, m);
+      if (m) threeState._facadePanelMats.push(m);
+    }
+    return byKey.get(key);
+  };
   for (const sec of secs) {
     const parts = facadeRectParts(sec);
     if (!parts.length) continue;
-    const mat = _facadePanelMaterial(sec);
-    if (!mat) continue;
-    threeState._facadePanelMats.push(mat);
+    const rects = facadeRects(sec);
     for (const part of parts) {
+      const mat = matOf(rects[part.ri]);
+      if (!mat) continue;
       const mesh = _facadePolyMesh(part.e, part.poly, FACADE_PANEL_OUT, mat);
       if (!mesh) continue;
       mesh.geometry.applyMatrix4(rootInv);
@@ -2370,11 +2401,14 @@ function facadeRectNetArea(secId, ri) {
   return facadeRectParts(secId).filter(p => p.ri === ri).reduce((a, p) => a + _facadePolyArea(p.poly), 0);
 }
 
+// Товар участка — товар его рамки (у рамок он свой); productId — запасной для
+// рамок без товара (null — доска по умолчанию на стороне расчёта).
 function facadePieces(secId, productId) {
   const mm = v => Math.round(v * 1000);
+  const rects = facadeRects(secId);
   return facadeRectParts(secId).map(p => ({
     wallId: p.e.id,
-    productId: productId || null,
+    productId: (rects[p.ri] && rects[p.ri].pid) || productId || null,
     vertices: p.poly.map(q => ({ x: mm(q.x), y: mm(q.y) })),
   }));
 }
@@ -2423,18 +2457,63 @@ function facadeWallsByCamera() {
   return list.map(q => q.f);
 }
 
-// Новая рамка: на стене, лучше всего обращённой к камере, — весь первый этаж
-// этой стены; занят — верх (фронтон, второй этаж); и так по следующим стенам.
-// null — свободного места нет.
+// Новая рамка (правка 2026-12-18, вторая редакция): ВСЕГДА на стене, лучше
+// всего обращённой к камере, на свободном месте — не поверх других рамок.
+// Кандидаты — прямоугольники между краями стены, верхом этажа и краями уже
+// стоящих рамок; берётся тот, что обошьёт больше всего (без проёмов), при
+// равенстве — ниже. Пустая стена — весь первый этаж. null — места нет.
 function facadeNewRect(secId) {
-  for (const f of facadeWallsByCamera()) {
-    const cands = [{ wallId: f.e.id, x: 0, y: 0, w: f.e.len, h: f.top0 }];
-    if (f.top - f.top0 > 0.3) cands.push({ wallId: f.e.id, x: 0, y: f.top0, w: f.e.len, h: f.top - f.top0 });
-    for (const r of cands) {
-      if (r.w >= FACADE_RECT_MIN && r.h >= FACADE_RECT_MIN && !facadeRectBlocked(r, secId, -1)) return r;
+  const f = facadeWallsByCamera()[0];
+  if (!f) return null;
+  const others = [];
+  for (const sec of (typeof FACADE_SECS !== 'undefined' ? FACADE_SECS : ['facade'])) {
+    for (const o of facadeRects(sec)) if (o.wallId === f.e.id && o.w > 0 && o.h > 0) others.push(o);
+  }
+  if (!others.length) return { wallId: f.e.id, x: 0, y: 0, w: f.e.len, h: f.top0 };
+  const xs = new Set([0, f.e.len]), ys = new Set([0, f.top0, f.top]);
+  for (const o of others) { xs.add(o.x); xs.add(o.x + o.w); ys.add(o.y); ys.add(o.y + o.h); }
+  const X = [...xs].filter(v => v >= 0 && v <= f.e.len).sort((a, b) => a - b);
+  const Y = [...ys].filter(v => v >= 0 && v <= f.top).sort((a, b) => a - b);
+  const net = r => {
+    let a = 0;
+    for (const q of f.surf) {
+      if (q.box.x1 <= r.x || q.box.x0 >= r.x + r.w || q.box.y1 <= r.y || q.box.y0 >= r.y + r.h) continue;
+      let poly = _facadeClipX(q.poly, r.x, r.x + r.w);
+      if (poly.length >= 3) poly = _facadeClipY(poly, r.y, r.y + r.h);
+      if (poly.length >= 3) a += _facadePolyArea(poly);
+    }
+    return a;
+  };
+  let best = null;
+  for (let i = 0; i < X.length; i++) for (let k = i + 1; k < X.length; k++) {
+    for (let j = 0; j < Y.length; j++) for (let l = j + 1; l < Y.length; l++) {
+      const r = { wallId: f.e.id, x: X[i], y: Y[j], w: X[k] - X[i], h: Y[l] - Y[j] };
+      if (r.w < FACADE_RECT_MIN || r.h < FACADE_RECT_MIN) continue;
+      if (facadeRectBlocked(r, secId, -1)) continue;
+      const a = net(r);
+      if (a < 0.05) continue;
+      if (!best || a > best.a + 1e-6 || (Math.abs(a - best.a) <= 1e-6 && r.y < best.r.y)) best = { r, a };
     }
   }
-  return null;
+  return best ? best.r : null;
+}
+
+// Подрезка рамки o рамкой c (правка 2026-12-18): рамка, на которую наползли,
+// уступает место — от неё остаётся самая большая из четырёх частей вне c
+// (слева, справа, снизу, сверху). Не наложились — o как есть; ничего не
+// осталось — null.
+function facadeTrimRect(o, c) {
+  if (o.wallId !== c.wallId) return o;
+  if (!(c.x < o.x + o.w - 1e-3 && c.x + c.w > o.x + 1e-3 && c.y < o.y + o.h - 1e-3 && c.y + c.h > o.y + 1e-3)) return o;
+  const cands = [
+    { ...o, w: c.x - o.x },
+    { ...o, x: c.x + c.w, w: o.x + o.w - (c.x + c.w) },
+    { ...o, h: c.y - o.y },
+    { ...o, y: c.y + c.h, h: o.y + o.h - (c.y + c.h) },
+  ].filter(r => r.w >= FACADE_RECT_MIN && r.h >= FACADE_RECT_MIN);
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.w * b.h - a.w * a.h);
+  return cands[0];
 }
 
 // Прилипание края: к ближайшей цели в пределах FACADE_EDGE_SNAP, иначе к сетке.
@@ -2517,7 +2596,12 @@ function _facadeLegacyToRects() {
       if (!byWall.has(q.e.id)) byWall.set(q.e.id, []);
       byWall.get(q.e.id).push(q);
     }
-    const rects = facadeRects(sec);
+    // Отделка одна (правка 2026-12-18): куски обеих старых отделок становятся
+    // рамками одного раздела со своим товаром.
+    const rects = facadeRects('facade');
+    const est = (S.estimate && S.estimate[sec]) || null, em = (S.elementMat && S.elementMat[sec]) || null;
+    const pid = (est && est.id) || (em && em.productId) || null;
+    const color = (!pid && em && em.color) || null;
     for (const [wallId, list] of byWall) {
       const e = list[0].e;
       const bb = { x0: Math.min(...list.map(q => q.box.x0)), x1: Math.max(...list.map(q => q.box.x1)),
@@ -2547,7 +2631,7 @@ function _facadeLegacyToRects() {
       for (const r of out) {
         if (r.x < 0.3) { r.w += r.x; r.x = 0; }
         if (r.x + r.w > e.len - 0.3) r.w = e.len - r.x;
-        rects.push({ wallId, ...r });
+        rects.push({ wallId, ...r, pid, color });
       }
     }
     if (sec === 'facade2') S.wallZones2 = {}; else S.wallZones = {};
